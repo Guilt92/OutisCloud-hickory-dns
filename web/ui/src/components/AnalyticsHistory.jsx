@@ -129,6 +129,11 @@ export default function AnalyticsHistory({ scope }) {
                 </ResponsiveContainer>
               )}
             </div>
+            {rows.length > 0 && <details className="px-5 pb-5 text-sm">
+              <summary className="cursor-pointer text-ink">View query history as a table</summary>
+              <div className="overflow-x-auto mt-3"><table className="table"><caption>Queries and failed answers over time</caption><thead><tr><th scope="col">Time</th><th scope="col">Queries</th><th scope="col">Failed</th></tr></thead>
+                <tbody>{rows.map((point, index) => <tr key={index}><th scope="row">{point.t}</th><td>{point.queries}</td><td>{point.failed}</td></tr>)}</tbody></table></div>
+            </details>}
           </div>
 
           {scope === 'admin' && !tenant && globalRows.length > 0 && (
@@ -137,6 +142,10 @@ export default function AnalyticsHistory({ scope }) {
               <div className="p-5 h-52"><ResponsiveContainer width="100%" height="100%"><LineChart data={globalRows}>
                 <XAxis dataKey="t" tick={{ fill: tick, fontSize: 11 }} stroke={grid} minTickGap={32} /><YAxis tick={{ fill: tick, fontSize: 11 }} stroke={grid} width={48} /><Tooltip contentStyle={tip} itemStyle={tipItem} />
                 <Line type="monotone" dataKey="requests" stroke={chartInk} strokeWidth={2} dot={false} /></LineChart></ResponsiveContainer></div>
+              <details className="px-5 pb-5 text-sm"><summary className="cursor-pointer text-ink">View global request history as a table</summary>
+                <div className="overflow-x-auto mt-3"><table className="table"><caption>All DNS requests over time</caption><thead><tr><th scope="col">Time</th><th scope="col">Requests</th></tr></thead>
+                  <tbody>{globalRows.map((point, index) => <tr key={index}><th scope="row">{point.t}</th><td>{point.requests}</td></tr>)}</tbody></table></div>
+              </details>
             </div>
           )}
 
@@ -199,6 +208,10 @@ export default function AnalyticsHistory({ scope }) {
                     <Line type="monotone" dataKey="zones" stroke={chartInk} strokeWidth={2} dot={false} /><Line type="monotone" dataKey="records" stroke={theme === 'dark' ? '#737373' : '#a3a3a3'} strokeWidth={2} dot={false} /></LineChart></ResponsiveContainer>
                 )}
               </div>
+              {usage.length > 0 && <details className="px-5 pb-5 text-sm"><summary className="cursor-pointer text-ink">View zone and record usage as a table</summary>
+                <div className="overflow-x-auto mt-3"><table className="table"><caption>Zone and record counts over time</caption><thead><tr><th scope="col">Time</th><th scope="col">Zones</th><th scope="col">Records</th></tr></thead>
+                  <tbody>{usage.map((point, index) => <tr key={index}><th scope="row">{point.t}</th><td>{point.zones}</td><td>{point.records}</td></tr>)}</tbody></table></div>
+              </details>}
             </div>
           </div>
         </>

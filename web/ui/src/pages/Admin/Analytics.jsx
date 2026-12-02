@@ -78,6 +78,10 @@ export default function Analytics() {
                 </ResponsiveContainer>
               )}
             </div>
+            {series.length > 0 && <details className="px-5 pb-5 text-sm"><summary className="cursor-pointer text-ink">View live query rate as a table</summary>
+              <div className="overflow-x-auto mt-3"><table className="table"><caption>Queries per second sampled while this page is open</caption><thead><tr><th scope="col">Time</th><th scope="col">Queries per second</th></tr></thead>
+                <tbody>{series.map((point, index) => <tr key={index}><th scope="row">{point.t}</th><td>{point.qps}</td></tr>)}</tbody></table></div>
+            </details>}
           </div>
 
           <div className="card overflow-hidden">

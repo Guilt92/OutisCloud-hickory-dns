@@ -74,7 +74,7 @@ export default function Login() {
       const loggedInUser = await login(username, password, otp);
       navigate(loggedInUser?.role === 'admin' ? '/admin' : '/user');
     } catch (err) {
-      if (err.message === 'mfa_required') { setNeedOtp(true); setError('Enter the 6-digit code from your authenticator app'); }
+      if (err.message === 'mfa_required') { setNeedOtp(true); setError('Enter an authenticator code or one-time recovery code'); }
       else setError(err.message || 'Invalid username or password');
     } finally {
       setIsLoading(false);
@@ -164,9 +164,9 @@ export default function Login() {
                 </div>
                 {needOtp && (
                   <div>
-                    <label htmlFor="otp" className="form-label">Authentication code</label>
-                    <input id="otp" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={otp}
-                      onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))} className="input py-3 font-mono tracking-[0.4em] text-center" placeholder="123456" />
+                    <label htmlFor="otp" className="form-label">Authentication or recovery code</label>
+                    <input id="otp" inputMode="text" autoComplete="one-time-code" maxLength={64} value={otp}
+                      onChange={(e) => setOtp(e.target.value.replace(/[^0-9a-f]/gi, ''))} className="input py-3 font-mono text-center" placeholder="123456" />
                   </div>
                 )}
                 <button type="submit" disabled={isLoading} className="btn-primary w-full py-3 text-sm">

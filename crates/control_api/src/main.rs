@@ -259,6 +259,7 @@ struct AppState {
     db: Arc<Pool>,
     jwt_secret: String,
     agent_signing_secret: String,
+    mfa_encryption_key: [u8; 32],
     dns_manager: Arc<DnsManager>,
     /// resolver used for domain-ownership TXT checks
     verify_resolver: std::net::SocketAddr,
@@ -1469,7 +1470,13 @@ async fn migrate_db(client: &Pool) -> Result<(), tokio_postgres::Error> {
          ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT false;
          ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version BIGINT NOT NULL DEFAULT 0;
          ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users (lower(email)) WHERE email IS NOT NULL AND email <> '';"
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users (lower(email)) WHERE email IS NOT NULL AND email <> '';
+         CREATE TABLE IF NOT EXISTS mfa_recovery_codes (
+             user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             code_hash TEXT NOT NULL,
+             created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+             PRIMARY KEY (user_id, code_hash)
+         );"
     ).await?;
     // token_blacklist: distinguish access-token revocations from refresh-token
     // sessions so refresh rotation can lock and retire exactly one token.
@@ -1667,7 +1674,7 @@ async fn login(
     }
 
     let user = data.db.query_opt(
-        "SELECT CAST(id AS varchar), password_hash, role, totp_enabled, totp_secret, token_version FROM users WHERE username = $1",
+        "SELECT CAST(id AS varchar), password_hash, role, token_version FROM users WHERE username = $1",
         &[&username]
     ).await;
     let user = match user {
@@ -1714,39 +1721,7 @@ async fn login(
         .ok()
         .flatten()
         .unwrap_or_else(|| "user".to_string());
-    let mut token_version: i64 = row.try_get(5).unwrap_or(0);
-
-    // second factor
-    if row.try_get::<_, bool>(3).unwrap_or(false) {
-        let secret = row
-            .try_get::<_, Option<String>>(4)
-            .ok()
-            .flatten()
-            .and_then(|s| data_encoding::BASE32_NOPAD.decode(s.as_bytes()).ok())
-            .unwrap_or_default();
-        match body.otp.as_deref() {
-            None | Some("") => {
-                return HttpResponse::Unauthorized().json(serde_json::json!({"error": "mfa_required", "details": "enter the code from your authenticator app"}));
-            }
-            Some(code)
-                if !ext::totp_verify(&secret, code, chrono::Utc::now().timestamp() as u64) =>
-            {
-                audit(
-                    &data.db,
-                    None,
-                    "login_failed",
-                    "user",
-                    Some(username.to_string()),
-                    &http_req,
-                    serde_json::json!({"reason": "otp"}),
-                )
-                .await;
-                return HttpResponse::Unauthorized()
-                    .json(serde_json::json!({"error": "invalid credentials"}));
-            }
-            _ => {}
-        }
-    }
+    let mut token_version: i64 = row.try_get(3).unwrap_or(0);
 
     // Refresh token: 7 days, stored only as a hash. One active session per
     // user (a new login replaces the previous refresh token). Locking the user
@@ -1770,7 +1745,7 @@ async fn login(
             .json(serde_json::json!({"error": "session_error"}));
     }
     let locked = match c.query_opt(
-        "SELECT password_hash, role, token_version FROM users WHERE CAST(id AS varchar) = $1 FOR UPDATE",
+        "SELECT password_hash, role, token_version, totp_enabled, totp_secret FROM users WHERE CAST(id AS varchar) = $1 FOR UPDATE",
         &[&id],
     ).await {
         Ok(Some(r)) => r,
@@ -1791,6 +1766,56 @@ async fn login(
         rollback_transaction(c).await;
         return HttpResponse::Unauthorized()
             .json(serde_json::json!({"error": "invalid credentials"}));
+    }
+    // Verify the second factor while holding the user row lock. This prevents
+    // a concurrent MFA enablement from racing an in-flight password login.
+    let mut used_recovery_code = false;
+    if locked.try_get::<_, bool>(3).unwrap_or(false) {
+        let Some(code) = body.otp.as_deref().filter(|code| !code.is_empty()) else {
+            rollback_transaction(c).await;
+            return HttpResponse::Unauthorized().json(serde_json::json!({
+                "error": "mfa_required",
+                "details": "enter an authenticator or recovery code"
+            }));
+        };
+        let secret = locked
+            .try_get::<_, Option<String>>(4)
+            .ok()
+            .flatten()
+            .and_then(|s| ext::decrypt_mfa_secret(&data.mfa_encryption_key, &id, &s))
+            .unwrap_or_default();
+        if !ext::totp_verify(&secret, code, chrono::Utc::now().timestamp() as u64) {
+            let consumed = c
+                .execute(
+                    "DELETE FROM mfa_recovery_codes WHERE CAST(user_id AS varchar) = $1 AND code_hash = $2",
+                    &[&id, &hash_token(code)],
+                )
+                .await;
+            match consumed {
+                Ok(1) => used_recovery_code = true,
+                Ok(_) => {
+                    rollback_transaction(c).await;
+                    audit(
+                        &data.db,
+                        None,
+                        "login_failed",
+                        "user",
+                        Some(username.to_string()),
+                        &http_req,
+                        serde_json::json!({"reason":"otp"}),
+                    )
+                    .await;
+                    return HttpResponse::Unauthorized()
+                        .json(serde_json::json!({"error":"invalid credentials"}));
+                }
+                Err(e) => {
+                    rollback_transaction(c).await;
+                    warn!("login recovery code: {}", full_error_string(&e));
+                    return HttpResponse::InternalServerError()
+                        .json(serde_json::json!({"error":"session_error"}));
+                }
+            }
+        }
     }
     role = locked.try_get(1).unwrap_or(role);
     token_version = locked.try_get(2).unwrap_or(token_version);
@@ -1833,7 +1858,7 @@ async fn login(
                 "user",
                 Some(id.clone()),
                 &http_req,
-                serde_json::json!({}),
+                serde_json::json!({"mfa_recovery_code": used_recovery_code}),
             )
             .await;
             HttpResponse::Ok().json(LoginResponse {
@@ -8334,6 +8359,16 @@ async fn main() -> std::io::Result<()> {
         std::env::var("JWT_SECRET").expect("JWT_SECRET environment variable must be set");
     let agent_signing_secret = std::env::var("AGENT_SIGNING_SECRET")
         .expect("AGENT_SIGNING_SECRET must be set separately from JWT_SECRET");
+    let mfa_encryption_key = ext::load_mfa_encryption_key().expect(
+        "MFA_ENCRYPTION_KEY or MFA_ENCRYPTION_KEY_FILE must contain a distinct 32-byte key",
+    );
+    if jwt_secret.as_bytes() == mfa_encryption_key.as_slice()
+        || agent_signing_secret.as_bytes() == mfa_encryption_key.as_slice()
+        || hickory_key_store::configured_wrapping_key()
+            .is_ok_and(|dnssec_key| dnssec_key == mfa_encryption_key)
+    {
+        panic!("MFA encryption key must be separate from JWT, agent, and DNSSEC keys");
+    }
     if agent_signing_secret.len() < 32
         || agent_signing_secret == jwt_secret
         || agent_signing_secret
@@ -8421,6 +8456,13 @@ async fn main() -> std::io::Result<()> {
             }
         }
     }
+    // Leave legacy seeds readable during a staged rollout. After all replicas
+    // run this version, the operator enables this one-time conversion.
+    let migrate_mfa_plaintext =
+        std::env::var("MFA_MIGRATE_LEGACY").is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+    ext::migrate_legacy_mfa_secrets(&client, &mfa_encryption_key, migrate_mfa_plaintext)
+        .await
+        .expect("failed to verify or migrate existing MFA secrets");
 
     // Bootstrap admin user if environment variables are set
     let force_bootstrap = std::env::var("FORCE_BOOTSTRAP")
@@ -8569,6 +8611,7 @@ async fn main() -> std::io::Result<()> {
         db: client.clone(),
         jwt_secret: jwt_secret.clone(),
         agent_signing_secret,
+        mfa_encryption_key,
         dns_manager: dns_manager.clone(),
         lookup_resolvers: match lookup::resolvers_from_env() {
             Ok(v) => v,

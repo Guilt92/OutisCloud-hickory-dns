@@ -995,6 +995,153 @@ pub async fn verify_zone(
 // MFA (TOTP, RFC 6238: HMAC-SHA1, 6 digits, 30 s)
 // ---------------------------------------------------------------------------
 
+const MFA_SECRET_PREFIX: &str = "mfa1:";
+
+/// A separate data-encryption key protects TOTP seeds. Operators may mount a
+/// mode-0400 file so the key is never copied into the database or backups.
+pub fn load_mfa_encryption_key() -> Result<[u8; 32], String> {
+    let direct = std::env::var("MFA_ENCRYPTION_KEY").ok();
+    let file = std::env::var("MFA_ENCRYPTION_KEY_FILE").ok();
+    let encoded = match (direct, file) {
+        (Some(_), Some(_)) => return Err("configure only one MFA encryption key source".into()),
+        (Some(encoded), None) => encoded,
+        (None, Some(path)) => {
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|_| "MFA encryption key file is unavailable".to_string())?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err("MFA encryption key file must be a regular file".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    return Err("MFA encryption key file must be private".into());
+                }
+            }
+            std::fs::read_to_string(path)
+                .map_err(|_| "MFA encryption key file is unreadable".to_string())?
+        }
+        (None, None) => return Err("MFA encryption key is required".into()),
+    };
+    hickory_key_store::parse_wrapping_key(encoded.trim())
+        .map_err(|_| "MFA encryption key must encode 32 random bytes".into())
+}
+
+pub fn encrypt_mfa_secret(key: &[u8; 32], user_id: &str, secret: &[u8]) -> Result<String, String> {
+    use ring::rand::SecureRandom;
+    let mut nonce = [0u8; 12];
+    ring::rand::SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "MFA encryption failed".to_string())?;
+    let key = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key)
+        .map_err(|_| "MFA encryption failed".to_string())?;
+    let key = ring::aead::LessSafeKey::new(key);
+    let mut encrypted = secret.to_vec();
+    key.seal_in_place_append_tag(
+        ring::aead::Nonce::assume_unique_for_key(nonce),
+        ring::aead::Aad::from(user_id),
+        &mut encrypted,
+    )
+    .map_err(|_| "MFA encryption failed".to_string())?;
+    let mut envelope = nonce.to_vec();
+    envelope.extend_from_slice(&encrypted);
+    Ok(format!(
+        "{}{}",
+        MFA_SECRET_PREFIX,
+        data_encoding::BASE64URL_NOPAD.encode(&envelope)
+    ))
+}
+
+pub fn decrypt_mfa_secret(key: &[u8; 32], user_id: &str, stored: &str) -> Option<Vec<u8>> {
+    let Some(encoded) = stored.strip_prefix(MFA_SECRET_PREFIX) else {
+        // Legacy plaintext is accepted only during the rolling migration.
+        return data_encoding::BASE32_NOPAD.decode(stored.as_bytes()).ok();
+    };
+    let envelope = data_encoding::BASE64URL_NOPAD
+        .decode(encoded.as_bytes())
+        .ok()?;
+    if envelope.len() < 12 + ring::aead::AES_256_GCM.tag_len() {
+        return None;
+    }
+    let nonce: [u8; 12] = envelope[..12].try_into().ok()?;
+    let key = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key).ok()?;
+    let key = ring::aead::LessSafeKey::new(key);
+    let mut ciphertext = envelope[12..].to_vec();
+    let secret = key
+        .open_in_place(
+            ring::aead::Nonce::assume_unique_for_key(nonce),
+            ring::aead::Aad::from(user_id),
+            &mut ciphertext,
+        )
+        .ok()?;
+    Some(secret.to_vec())
+}
+
+pub async fn migrate_legacy_mfa_secrets(
+    db: &Pool,
+    key: &[u8; 32],
+    migrate_plaintext: bool,
+) -> anyhow::Result<usize> {
+    let rows = db
+        .query(
+            "SELECT id::text, totp_secret FROM users WHERE totp_secret IS NOT NULL",
+            &[],
+        )
+        .await?;
+    let mut migrated = 0;
+    for row in rows {
+        let id: String = row.get(0);
+        let old: String = row.get(1);
+        if old.starts_with(MFA_SECRET_PREFIX) {
+            decrypt_mfa_secret(key, &id, &old).ok_or_else(|| {
+                anyhow::anyhow!("MFA key cannot authenticate stored secret for user {id}")
+            })?;
+            continue;
+        }
+        let secret = data_encoding::BASE32_NOPAD
+            .decode(old.as_bytes())
+            .map_err(|_| anyhow::anyhow!("invalid legacy MFA secret for user {id}"))?;
+        if !migrate_plaintext {
+            continue;
+        }
+        let encrypted = encrypt_mfa_secret(key, &id, &secret)
+            .map_err(|_| anyhow::anyhow!("MFA encryption failed for user {id}"))?;
+        migrated += db
+            .execute(
+                "UPDATE users SET totp_secret = $1 WHERE id = $2::text::uuid AND totp_secret = $3",
+                &[&encrypted, &id, &old],
+            )
+            .await? as usize;
+    }
+    Ok(migrated)
+}
+
+#[cfg(test)]
+mod mfa_crypto_tests {
+    use super::{decrypt_mfa_secret, encrypt_mfa_secret};
+
+    #[test]
+    fn mfa_envelope_authenticates_key_user_and_ciphertext() {
+        let key = [0x73; 32];
+        let encoded = encrypt_mfa_secret(&key, "user-1", b"01234567890123456789").unwrap();
+        assert!(encoded.starts_with("mfa1:"));
+        assert!(!encoded.contains("01234567890123456789"));
+        assert_eq!(
+            decrypt_mfa_secret(&key, "user-1", &encoded),
+            Some(b"01234567890123456789".to_vec())
+        );
+        assert_eq!(decrypt_mfa_secret(&[0x74; 32], "user-1", &encoded), None);
+        assert_eq!(decrypt_mfa_secret(&key, "user-2", &encoded), None);
+        let mut tampered = encoded.into_bytes();
+        let last = tampered.last_mut().unwrap();
+        *last = if *last == b'A' { b'B' } else { b'A' };
+        assert_eq!(
+            decrypt_mfa_secret(&key, "user-1", &String::from_utf8(tampered).unwrap()),
+            None
+        );
+    }
+}
+
 fn hotp(secret: &[u8], counter: u64) -> u32 {
     use hmac::Mac as _;
     let mut mac = <Hmac<sha1::Sha1> as hmac::Mac>::new_from_slice(secret).expect("hmac key");
@@ -1064,18 +1211,43 @@ pub async fn mfa_setup(data: web::Data<AppState>, req: HttpRequest) -> impl Resp
         return HttpResponse::Conflict()
             .json(serde_json::json!({"error": "MFA is already enabled; disable it first"}));
     }
-    if let Err(e) = data
+    let stored_secret = match encrypt_mfa_secret(&data.mfa_encryption_key, &tok.claims.sub, &secret)
+    {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::InternalServerError()
+                .json(serde_json::json!({"error":"MFA encryption failed"}));
+        }
+    };
+    let updated = data
         .db
         .execute(
-            "UPDATE users SET totp_secret = $1 WHERE CAST(id AS varchar) = $2",
-            &[&s32, &tok.claims.sub],
+            "UPDATE users SET totp_secret = $1 WHERE CAST(id AS varchar) = $2 AND totp_enabled = false",
+            &[&stored_secret, &tok.claims.sub],
         )
-        .await
-    {
-        warn!("mfa_setup: {}", full_error_string(&e));
-        return HttpResponse::InternalServerError()
-            .json(serde_json::json!({"error":"database error"}));
+        .await;
+    match updated {
+        Ok(1) => {}
+        Ok(_) => {
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({"error":"MFA is already enabled"}));
+        }
+        Err(e) => {
+            warn!("mfa_setup: {}", full_error_string(&e));
+            return HttpResponse::InternalServerError()
+                .json(serde_json::json!({"error":"database error"}));
+        }
     }
+    audit(
+        &data.db,
+        Some(&tok.claims.sub),
+        "mfa_setup",
+        "user",
+        Some(tok.claims.sub.clone()),
+        &req,
+        serde_json::json!({}),
+    )
+    .await;
     HttpResponse::Ok().json(serde_json::json!({
         "secret": s32,
         "otpauth_url": format!("otpauth://totp/OutisCloud:{}?secret={}&issuer=OutisCloud&digits=6&period=30", username, s32)
@@ -1113,10 +1285,15 @@ pub async fn mfa_enable(
                 .json(serde_json::json!({"error":"database error"}));
         }
     };
-    let Some(secret) = secret.and_then(|s| data_encoding::BASE32_NOPAD.decode(s.as_bytes()).ok())
-    else {
+    let Some(secret_encoded) = secret else {
         return HttpResponse::BadRequest()
             .json(serde_json::json!({"error": "run /auth/mfa/setup first"}));
+    };
+    let Some(secret) =
+        decrypt_mfa_secret(&data.mfa_encryption_key, &tok.claims.sub, &secret_encoded)
+    else {
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({"error":"invalid stored MFA secret"}));
     };
     if !totp_verify(&secret, &body.code, chrono::Utc::now().timestamp() as u64) {
         return HttpResponse::BadRequest().json(serde_json::json!({"error": "invalid code"}));
@@ -1137,8 +1314,8 @@ pub async fn mfa_enable(
     }
     let updated = match c.execute(
         "UPDATE users SET totp_enabled = true, token_version = token_version + 1, updated_at = now() \
-         WHERE CAST(id AS varchar) = $1",
-        &[&tok.claims.sub],
+         WHERE CAST(id AS varchar) = $1 AND totp_enabled = false AND totp_secret = $2",
+        &[&tok.claims.sub, &secret_encoded],
     ).await {
         Ok(n) => n,
         Err(e) => {
@@ -1149,7 +1326,37 @@ pub async fn mfa_enable(
     };
     if updated == 0 {
         let _ = c.batch_execute("ROLLBACK").await;
-        return HttpResponse::NotFound().json(serde_json::json!({"error":"user not found"}));
+        return HttpResponse::Conflict()
+            .json(serde_json::json!({"error":"MFA enrollment changed; start setup again"}));
+    }
+    let recovery_codes: Vec<String> = (0..10)
+        .map(|_| data_encoding::HEXLOWER.encode(&rand::random::<[u8; 32]>()))
+        .collect();
+    if let Err(e) = c
+        .execute(
+            "DELETE FROM mfa_recovery_codes WHERE CAST(user_id AS varchar) = $1",
+            &[&tok.claims.sub],
+        )
+        .await
+    {
+        let _ = c.batch_execute("ROLLBACK").await;
+        warn!("mfa_enable recovery reset: {}", full_error_string(&e));
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({"error":"database error"}));
+    }
+    for code in &recovery_codes {
+        if let Err(e) = c
+            .execute(
+                "INSERT INTO mfa_recovery_codes(user_id, code_hash) VALUES ($1::text::uuid, $2)",
+                &[&tok.claims.sub, &hash_token(code)],
+            )
+            .await
+        {
+            let _ = c.batch_execute("ROLLBACK").await;
+            warn!("mfa_enable recovery insert: {}", full_error_string(&e));
+            return HttpResponse::InternalServerError()
+                .json(serde_json::json!({"error":"database error"}));
+        }
     }
     if let Err(e) = c.execute(
         "DELETE FROM token_blacklist WHERE CAST(user_id AS varchar) = $1 AND token_type = 'refresh'",
@@ -1175,7 +1382,10 @@ pub async fn mfa_enable(
         serde_json::json!({}),
     )
     .await;
-    HttpResponse::Ok().json(serde_json::json!({"mfa": "enabled"}))
+    HttpResponse::Ok().json(serde_json::json!({
+        "mfa": "enabled",
+        "recovery_codes": recovery_codes
+    }))
 }
 
 pub async fn mfa_disable(
@@ -1207,9 +1417,10 @@ pub async fn mfa_disable(
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "password required"}));
     }
     let secret = secret
-        .and_then(|s| data_encoding::BASE32_NOPAD.decode(s.as_bytes()).ok())
+        .and_then(|s| decrypt_mfa_secret(&data.mfa_encryption_key, &tok.claims.sub, &s))
         .unwrap_or_default();
-    if !totp_verify(&secret, &body.code, chrono::Utc::now().timestamp() as u64) {
+    let totp_valid = totp_verify(&secret, &body.code, chrono::Utc::now().timestamp() as u64);
+    if !totp_valid && body.code.len() != 64 {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "invalid code"}));
     }
     let tx = match data.db.begin().await {
@@ -1225,6 +1436,27 @@ pub async fn mfa_disable(
         warn!("mfa_disable begin: {}", full_error_string(&e));
         return HttpResponse::InternalServerError()
             .json(serde_json::json!({"error":"database error"}));
+    }
+    if !totp_valid {
+        match c
+            .execute(
+                "DELETE FROM mfa_recovery_codes WHERE CAST(user_id AS varchar) = $1 AND code_hash = $2",
+                &[&tok.claims.sub, &hash_token(&body.code)],
+            )
+            .await
+        {
+            Ok(1) => {}
+            Ok(_) => {
+                let _ = c.batch_execute("ROLLBACK").await;
+                return HttpResponse::Forbidden().json(serde_json::json!({"error":"invalid code"}));
+            }
+            Err(e) => {
+                let _ = c.batch_execute("ROLLBACK").await;
+                warn!("mfa_disable recovery code: {}", full_error_string(&e));
+                return HttpResponse::InternalServerError()
+                    .json(serde_json::json!({"error":"database error"}));
+            }
+        }
     }
     let updated = match c
         .execute(
@@ -1246,6 +1478,18 @@ pub async fn mfa_disable(
     if updated == 0 {
         let _ = c.batch_execute("ROLLBACK").await;
         return HttpResponse::NotFound().json(serde_json::json!({"error":"user not found"}));
+    }
+    if let Err(e) = c
+        .execute(
+            "DELETE FROM mfa_recovery_codes WHERE CAST(user_id AS varchar) = $1",
+            &[&tok.claims.sub],
+        )
+        .await
+    {
+        let _ = c.batch_execute("ROLLBACK").await;
+        warn!("mfa_disable recovery cleanup: {}", full_error_string(&e));
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({"error":"database error"}));
     }
     if let Err(e) = c.execute(
         "DELETE FROM token_blacklist WHERE CAST(user_id AS varchar) = $1 AND token_type = 'refresh'",

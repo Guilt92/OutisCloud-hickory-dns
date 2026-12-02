@@ -45,6 +45,7 @@ async fn setup() -> Option<Env> {
         db: client.clone(),
         jwt_secret: "unit-test-secret-unit-test-secret-1234".to_string(),
         agent_signing_secret: "agent-test-secret-agent-test-secret-1234".to_string(),
+        mfa_encryption_key: [0x73; 32],
         dns_manager: Arc::new(DnsManager::new(dir.path().to_string_lossy().to_string())),
         verify_resolver: "127.0.0.1:9".parse().unwrap(),
         verify_domains: false,
@@ -3009,6 +3010,18 @@ async fn mfa_enrol_login_and_disable() {
     let secret = data_encoding::BASE32_NOPAD
         .decode(setup["secret"].as_str().unwrap().as_bytes())
         .unwrap();
+    let stored_secret: String = env
+        .state
+        .db
+        .query_one(
+            "SELECT totp_secret FROM users WHERE id = $1::text::uuid",
+            &[&uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(stored_secret.starts_with("mfa1:"));
+    assert!(!stored_secret.contains(setup["secret"].as_str().unwrap()));
     assert!(
         setup["otpauth_url"]
             .as_str()
@@ -3026,7 +3039,7 @@ async fn mfa_enrol_login_and_disable() {
         j(serde_json::json!({"code": "000000"}))
     );
     assert_eq!(st, 400);
-    let (st, _, _) = call!(
+    let (st, enabled, _) = call!(
         app,
         post,
         "/api/v1/auth/mfa/enable",
@@ -3034,6 +3047,26 @@ async fn mfa_enrol_login_and_disable() {
         j(serde_json::json!({"code": ext::totp_now(&secret)}))
     );
     assert_eq!(st, 200);
+    let recovery_codes = enabled["recovery_codes"].as_array().unwrap();
+    assert_eq!(recovery_codes.len(), 10);
+    let first_recovery = recovery_codes[0].as_str().unwrap();
+    let second_recovery = recovery_codes[1].as_str().unwrap();
+    assert_eq!(first_recovery.len(), 64);
+    let stored: Vec<tokio_postgres::Row> = env
+        .state
+        .db
+        .query(
+            "SELECT code_hash FROM mfa_recovery_codes WHERE CAST(user_id AS varchar) = $1",
+            &[&uid],
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 10);
+    assert!(
+        stored
+            .iter()
+            .all(|row| row.get::<_, String>(0) != first_recovery)
+    );
 
     // now a password alone is not enough
     let (st, b, _) = call!(app, post, "/api/v1/auth/login", None::<&str>, login(None));
@@ -3049,6 +3082,23 @@ async fn mfa_enrol_login_and_disable() {
         login(Some("123456"))
     );
     assert_eq!(st, 401);
+    let (st, recovered, _) = call!(
+        app,
+        post,
+        "/api/v1/auth/login",
+        None::<&str>,
+        login(Some(first_recovery))
+    );
+    assert_eq!(st, 200);
+    assert!(recovered["token"].is_string());
+    let (st, _, _) = call!(
+        app,
+        post,
+        "/api/v1/auth/login",
+        None::<&str>,
+        login(Some(first_recovery))
+    );
+    assert_eq!(st, 401, "a recovery code cannot be replayed");
     let (st, b, _) = call!(
         app,
         post,
@@ -3059,6 +3109,14 @@ async fn mfa_enrol_login_and_disable() {
     assert_eq!(st, 200);
     assert!(b["token"].is_string());
     let tok_after_enable = b["token"].as_str().unwrap().to_string();
+    let (st, _, _) = call!(
+        app,
+        post,
+        "/api/v1/auth/mfa/setup",
+        Some(&tok_after_enable),
+        None
+    );
+    assert_eq!(st, 409, "setup must not replace an enabled MFA secret");
 
     // enabling MFA invalidated the session that existed before it
     let (st, _, _) = call!(app, get, "/api/v1/auth/me", Some(&tok), None);
@@ -3081,9 +3139,20 @@ async fn mfa_enrol_login_and_disable() {
         post,
         "/api/v1/auth/mfa/disable",
         Some(&tok_after_enable),
-        j(serde_json::json!({"code": ext::totp_now(&secret), "password": "mfa-password-1"}))
+        j(serde_json::json!({"code": second_recovery, "password": "mfa-password-1"}))
     );
     assert_eq!(st, 200);
+    let remaining: i64 = env
+        .state
+        .db
+        .query_one(
+            "SELECT count(*) FROM mfa_recovery_codes WHERE CAST(user_id AS varchar) = $1",
+            &[&uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(remaining, 0, "disabling MFA revokes unused recovery codes");
     let (st, _, _) = call!(app, get, "/api/v1/auth/me", Some(&tok_after_enable), None);
     assert_eq!(
         st, 401,
@@ -3091,6 +3160,78 @@ async fn mfa_enrol_login_and_disable() {
     );
     let (st, _, _) = call!(app, post, "/api/v1/auth/login", None::<&str>, login(None));
     assert_eq!(st, 200);
+    let legacy = data_encoding::BASE32_NOPAD.encode(&secret);
+    env.state
+        .db
+        .execute(
+            "UPDATE users SET totp_secret = $1 WHERE id = $2::text::uuid",
+            &[&legacy, &uid],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ext::migrate_legacy_mfa_secrets(&env.state.db, &env.state.mfa_encryption_key, false)
+            .await
+            .unwrap(),
+        0,
+        "staged startup must leave legacy secrets readable by older replicas"
+    );
+    assert_eq!(
+        ext::migrate_legacy_mfa_secrets(&env.state.db, &env.state.mfa_encryption_key, true)
+            .await
+            .unwrap(),
+        1
+    );
+    let migrated: String = env
+        .state
+        .db
+        .query_one(
+            "SELECT totp_secret FROM users WHERE id = $1::text::uuid",
+            &[&uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(migrated.starts_with("mfa1:"));
+    assert_eq!(
+        ext::decrypt_mfa_secret(&env.state.mfa_encryption_key, &uid, &migrated),
+        Some(secret)
+    );
+    assert!(
+        ext::migrate_legacy_mfa_secrets(&env.state.db, &[0x74; 32], false)
+            .await
+            .is_err(),
+        "startup must reject a wrong MFA wrapping key"
+    );
+    env.cleanup().await;
+}
+
+#[actix_web::test]
+async fn mfa_recovery_code_is_consumed_once_under_concurrent_attempts() {
+    let Some(env) = setup().await else { return };
+    let code = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 32]>());
+    let hash = hash_token(&code);
+    env.state
+        .db
+        .execute(
+            "INSERT INTO mfa_recovery_codes(user_id, code_hash) VALUES ($1::text::uuid, $2)",
+            &[&env.admin, &hash],
+        )
+        .await
+        .unwrap();
+    let a = env.state.db.clone();
+    let b = env.state.db.clone();
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&env.admin, &hash];
+    let first = a.execute(
+        "DELETE FROM mfa_recovery_codes WHERE user_id = $1::text::uuid AND code_hash = $2",
+        &params,
+    );
+    let second = b.execute(
+        "DELETE FROM mfa_recovery_codes WHERE user_id = $1::text::uuid AND code_hash = $2",
+        &params,
+    );
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first.unwrap() + second.unwrap(), 1);
     env.cleanup().await;
 }
 
@@ -5003,6 +5144,7 @@ async fn legacy_schema_upgrades_in_place_keeping_data() {
         db: pool.clone(),
         jwt_secret: "unit-test-secret-unit-test-secret-1234".into(),
         agent_signing_secret: "agent-test-secret-agent-test-secret-1234".into(),
+        mfa_encryption_key: [0x73; 32],
         dns_manager: Arc::new(DnsManager::new(dir.path().to_string_lossy().to_string())),
         verify_resolver: "127.0.0.1:9".parse().unwrap(),
         verify_domains: false,
@@ -5730,6 +5872,30 @@ async fn tenants_isolate_customers_and_enforce_quotas() {
     assert_eq!(st, 404);
     let (st, _, _) = call!(app, get, "/api/v1/analytics/global", Some(&ta), None);
     assert_eq!(st, 403);
+    let (st, found, raw) = call!(
+        app,
+        get,
+        "/api/v1/zones?q=carol-one.example",
+        Some(&ta),
+        None
+    );
+    assert_eq!(st, 200, "{raw}");
+    assert!(
+        found["data"].as_array().unwrap().is_empty(),
+        "zone search must not reveal other tenants"
+    );
+    for path in [
+        "/api/v1/agents?q=carol",
+        "/api/v1/users?q=carol",
+        "/api/v1/audit/logs?q=carol",
+        "/api/v1/audit/logs/export?q=carol",
+    ] {
+        let (st, _, _) = call!(app, get, path, Some(&ta), None);
+        assert_eq!(
+            st, 403,
+            "customer must not query platform-global resource: {path}"
+        );
+    }
     let (st, _, _) = call!(
         app,
         post,
