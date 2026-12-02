@@ -3361,6 +3361,31 @@ async fn audit_pagination_filters_and_retention() {
         None
     );
     assert_eq!(st, 403);
+    // Disabling retention (including a defensive direct call with a negative
+    // value) never deletes any row.
+    let before: i64 = env
+        .state
+        .db
+        .query_one(
+            "SELECT count(*) FROM audit_logs WHERE resource_type = 'test'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(ext::purge_audit(&env.state.db, 0).await.unwrap(), 0);
+    assert_eq!(ext::purge_audit(&env.state.db, -1).await.unwrap(), 0);
+    let after: i64 = env
+        .state
+        .db
+        .query_one(
+            "SELECT count(*) FROM audit_logs WHERE resource_type = 'test'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(before, after);
     // retention removes only what is older than the window
     let removed = ext::purge_audit(&env.state.db, 250).await.unwrap();
     assert_eq!(removed, 4, "entries at 300, 400, 500, 600 days");

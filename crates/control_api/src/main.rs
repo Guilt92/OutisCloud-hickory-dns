@@ -8633,10 +8633,14 @@ async fn main() -> std::io::Result<()> {
     };
 
     // audit retention (AUDIT_RETENTION_DAYS, default 365, 0 = keep forever)
-    let retention_days: i64 = std::env::var("AUDIT_RETENTION_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(365);
+    let retention_env = std::env::var("AUDIT_RETENTION_DAYS").ok();
+    let retention_days = match ext::parse_audit_retention_days(retention_env.as_deref()) {
+        Ok(days) => days,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
     if retention_days > 0 {
         let db = app_state.db.clone();
         tokio::spawn(async move {

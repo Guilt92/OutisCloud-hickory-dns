@@ -2462,8 +2462,24 @@ pub async fn export_audit(
         .streaming(stream)
 }
 
+/// Parse audit retention without silently turning an invalid policy into a
+/// destructive default. Zero disables deletion; negative values are invalid.
+pub fn parse_audit_retention_days(value: Option<&str>) -> Result<i64, &'static str> {
+    match value {
+        None => Ok(365),
+        Some(raw) => raw
+            .parse::<i64>()
+            .ok()
+            .filter(|days| (0..=36_500).contains(days))
+            .ok_or("AUDIT_RETENTION_DAYS must be an integer from 0 to 36500"),
+    }
+}
+
 /// Delete audit rows older than `days`; returns the number removed.
 pub async fn purge_audit(db: &Pool, days: i64) -> Result<u64, tokio_postgres::Error> {
+    if days <= 0 {
+        return Ok(0);
+    }
     db.execute(
         "DELETE FROM audit_logs WHERE created_at < now() - ($1::bigint * interval '1 day')",
         &[&days],
@@ -2505,6 +2521,19 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    #[test]
+    fn audit_retention_policy_rejects_invalid_values_without_fallback() {
+        assert_eq!(parse_audit_retention_days(None), Ok(365));
+        assert_eq!(parse_audit_retention_days(Some("0")), Ok(0));
+        assert_eq!(parse_audit_retention_days(Some("36500")), Ok(36500));
+        for invalid in ["", "-1", "tomorrow", "36501", "1.5"] {
+            assert!(
+                parse_audit_retention_days(Some(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn page_query_is_bounded() {
