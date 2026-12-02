@@ -163,6 +163,14 @@ pub fn key_dir(zone_dir: &str) -> std::path::PathBuf {
     std::path::Path::new(zone_dir).join("dnssec-keys")
 }
 
+fn install_new_key_file(tmp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    // A hard link into the same directory is atomic and refuses an existing
+    // target. The temporary file is unlinked only after the new name exists.
+    let result = std::fs::hard_link(tmp, path);
+    let _ = std::fs::remove_file(tmp);
+    result
+}
+
 /// Write the private key atomically with restrictive permissions.
 pub fn write_key_file(path: &std::path::Path, pem: &str) -> std::io::Result<()> {
     use std::io::Write;
@@ -186,10 +194,11 @@ pub fn write_key_file(path: &std::path::Path, pem: &str) -> std::io::Result<()> 
         return Err(error);
     }
     drop(f);
-    if let Err(error) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
+    // rename() replaces an existing destination. Two writers can both pass
+    // the earlier path.exists() check; replacing then deleting on a losing
+    // database insert would destroy the winner's private key. hard_link() is
+    // atomic and fails if another writer already installed this key tag.
+    install_new_key_file(&tmp, path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     if let Some(dir) = path.parent() {
         if let Ok(dir) = std::fs::File::open(dir) {
@@ -240,6 +249,10 @@ pub const SCHEMA: &str = "
         retired_at TIMESTAMPTZ
     );
     CREATE INDEX IF NOT EXISTS idx_dnssec_keys_zone ON dnssec_keys(zone_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dnssec_keys_one_active_per_zone
+        ON dnssec_keys(zone_id) WHERE status = 'active';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dnssec_keys_one_new_per_zone
+        ON dnssec_keys(zone_id) WHERE status = 'new';
 ";
 
 // ---------------------------------------------------------------------------
@@ -661,6 +674,9 @@ async fn add_key(
     ).await;
     if let Err(e) = res {
         let _ = std::fs::remove_file(&path);
+        if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) {
+            return Err(HttpResponse::Conflict().json(serde_json::json!({"error": "dnssec_key_state_changed", "details": "another key operation completed first; refresh the zone and retry"})));
+        }
         return Err(db_err("insert key", &e));
     }
     Ok(key)
@@ -1071,6 +1087,23 @@ mod unit_tests {
         assert_eq!(parse_algorithm("13"), Some(Algorithm::ECDSAP256SHA256));
         assert_eq!(parse_algorithm("RSASHA1"), None);
         assert_eq!(parse_algorithm("md5"), None);
+    }
+
+    #[test]
+    fn key_install_never_replaces_existing_private_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zone.pem");
+        let first = dir.path().join("first.tmp");
+        let second = dir.path().join("second.tmp");
+        std::fs::write(&first, b"first private key").unwrap();
+        std::fs::write(&second, b"second private key").unwrap();
+        install_new_key_file(&first, &path).unwrap();
+        assert_eq!(
+            install_new_key_file(&second, &path).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"first private key");
+        assert!(!first.exists() && !second.exists());
     }
 }
 

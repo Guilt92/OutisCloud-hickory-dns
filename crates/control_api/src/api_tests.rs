@@ -8886,6 +8886,58 @@ async fn zone_lifecycle_suspend_and_activate() {
 }
 
 #[actix_web::test]
+async fn dnssec_key_generation_is_unique_under_concurrent_inserts() {
+    let Some(env) = setup().await else { return };
+    let app = app!(env);
+    let token = env.token(&env.admin, "admin");
+    let zone_id = make_zone(&env, &app, &token, "dnssec-key-race.example").await;
+    let (status, _, raw) = call!(
+        app,
+        post,
+        &format!("/api/v1/zones/{zone_id}/dnssec/enable"),
+        Some(&token),
+        j(serde_json::json!({}))
+    );
+    assert_eq!(status, 201, "{raw}");
+
+    let insert = "INSERT INTO dnssec_keys (id, zone_id, key_tag, algorithm, public_key, key_file, status) \
+                  VALUES ($1::text::uuid, $2::text::uuid, $3, 'ED25519', 'public', 'fixture.pem', $4)";
+    let active = env
+        .state
+        .db
+        .execute(
+            insert,
+            &[&Uuid::new_v4().to_string(), &zone_id, &12345_i32, &"active"],
+        )
+        .await;
+    assert_eq!(
+        active.unwrap_err().code(),
+        Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+    );
+
+    let first_id = Uuid::new_v4().to_string();
+    let second_id = Uuid::new_v4().to_string();
+    let first_params: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
+        [&first_id, &zone_id, &12346_i32, &"new"];
+    let second_params: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
+        [&second_id, &zone_id, &12347_i32, &"new"];
+    let first = env.state.db.execute(insert, &first_params);
+    let second = env.state.db.execute(insert, &second_params);
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+    assert!(
+        first.err().or(second.err()).unwrap().code()
+            == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+    );
+    let count: i64 = env.state.db.query_one(
+        "SELECT count(*) FROM dnssec_keys WHERE CAST(zone_id AS varchar) = $1 AND status <> 'retired'",
+        &[&zone_id],
+    ).await.unwrap().get(0);
+    assert_eq!(count, 2);
+    env.cleanup().await;
+}
+
+#[actix_web::test]
 async fn dnssec_rollover_carries_algorithm_and_protects_new_key() {
     let Some(env) = setup().await else { return };
     let app = app!(env);
