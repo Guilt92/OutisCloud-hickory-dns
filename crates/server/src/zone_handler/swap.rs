@@ -24,10 +24,10 @@ pub struct RateLimitConfig {
     pub burst: u32,
     /// Response Rate Limiting "slip": every `slip`-th over-budget UDP query is answered with an
     /// empty truncated (TC=1) response instead of being dropped, so a legitimate client that
-    /// shares a (spoofed) address with a flood retries over TCP and still gets an answer, while
-    /// the small response gives a reflection attacker no amplification. 0 = always drop,
-    /// 1 = always truncate. Queries over TCP are never rate limited: the handshake proves the
-    /// source address.
+    /// shares a (spoofed) address with a flood can retry over TCP. The retry
+    /// shares the source budget, so it may receive REFUSED until the budget
+    /// refills. The small UDP response gives a reflection attacker no
+    /// amplification. 0 = always drop, 1 = always truncate.
     pub slip: u32,
 }
 
@@ -52,6 +52,23 @@ fn limiter_key(ip: IpAddr) -> IpAddr {
 
 fn zone_is_expired(expired: &HashSet<LowerName>, query_name: &LowerName) -> bool {
     expired.iter().any(|zone| zone.zone_of(query_name))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LimitResponse {
+    Drop,
+    Truncate,
+    Refuse,
+}
+
+fn limited_response(protocol: Protocol, slip: u32, count: u64) -> LimitResponse {
+    if protocol.is_stream() {
+        LimitResponse::Refuse
+    } else if slip > 0 && count % u64::from(slip) == 0 {
+        LimitResponse::Truncate
+    } else {
+        LimitResponse::Drop
+    }
 }
 
 fn is_expired_query(expired: &HashSet<LowerName>, request: &Request) -> bool {
@@ -200,26 +217,32 @@ impl RequestHandler for SwapHandler {
         request: &Request,
         response_handle: R,
     ) -> ResponseInfo {
-        if request.protocol() != Protocol::Tcp && !self.allow(request.src().ip()) {
+        if !self.allow(request.src().ip()) {
             // Over budget. Replying with a full answer (or even REFUSED) would let spoofed-source
             // floods reflect traffic at the victim, so the query is dropped, except for the
             // occasional tiny TC=1 "slip" that lets a real client retry over TCP.
             let n = self.shared.limited.fetch_add(1, Ordering::Relaxed) + 1;
             let mut header = Header::response_from_request(request.header());
-            let slip = self.shared.slip;
-            if slip > 0 && request.protocol() == Protocol::Udp && n % u64::from(slip) == 0 {
-                self.shared.slipped.fetch_add(1, Ordering::Relaxed);
-                header.set_truncated(true);
-                let response = MessageResponseBuilder::new(request.raw_queries(), None)
-                    .build_no_records(header);
-                let mut response_handle = response_handle;
-                return match response_handle.send_response(response).await {
-                    Ok(info) => info,
-                    Err(_) => ResponseInfo::from(header),
-                };
+            match limited_response(request.protocol(), self.shared.slip, n) {
+                LimitResponse::Drop => {
+                    header.set_response_code(ResponseCode::Refused);
+                    return ResponseInfo::from(header);
+                }
+                LimitResponse::Truncate => {
+                    self.shared.slipped.fetch_add(1, Ordering::Relaxed);
+                    header.set_truncated(true);
+                }
+                LimitResponse::Refuse => {
+                    header.set_response_code(ResponseCode::Refused);
+                }
             }
-            header.set_response_code(ResponseCode::Refused);
-            return ResponseInfo::from(header);
+            let response =
+                MessageResponseBuilder::new(request.raw_queries(), None).build_no_records(header);
+            let mut response_handle = response_handle;
+            return match response_handle.send_response(response).await {
+                Ok(info) => info,
+                Err(_) => ResponseInfo::from(header),
+            };
         }
         let expired_query = {
             let expired_zones = self
@@ -285,6 +308,19 @@ mod tests {
         assert!(h.allow(b), "other sources are unaffected");
         let off = SwapHandler::new(Catalog::new(), None);
         assert!((0..1000).all(|_| off.allow(a)), "no limiter configured");
+    }
+
+    #[test]
+    fn transport_limit_responses_do_not_amplify_udp_and_refuse_streams() {
+        assert_eq!(limited_response(Protocol::Udp, 0, 1), LimitResponse::Drop);
+        assert_eq!(limited_response(Protocol::Udp, 3, 2), LimitResponse::Drop);
+        assert_eq!(
+            limited_response(Protocol::Udp, 3, 3),
+            LimitResponse::Truncate
+        );
+        assert_eq!(limited_response(Protocol::Tcp, 3, 3), LimitResponse::Refuse);
+        #[cfg(feature = "__tls")]
+        assert_eq!(limited_response(Protocol::Tls, 3, 3), LimitResponse::Refuse);
     }
 
     #[test]

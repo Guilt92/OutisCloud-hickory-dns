@@ -55,10 +55,10 @@ hickory-server = { version = "0.26.0-alpha.1", path = "../server", default-featu
 hickory-resolver = { version = "0.26.0-alpha.1", path = "../resolver", optional = true }
 geodns = { version = "0.1.0", path = "../geodns" }
 hickory-key-store = { path = "../key-store" }
+futures-util = "0.3"
 
 [dev-dependencies]
 actix-http = "3"
-futures-util = "0.3"
 tempfile = "3"
 tokio-test = "0.4"
 
