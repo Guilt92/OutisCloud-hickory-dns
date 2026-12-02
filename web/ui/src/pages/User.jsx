@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Globe, FileText, Search, ShieldCheck, LifeBuoy, ArrowRight, Plus, CheckCircle2, Clock, Lock } from 'lucide-react';
 import api from '../api/client';
@@ -12,15 +12,19 @@ export default function UserOverview() {
   const [d, setD] = useState({ loading: true });
   const canWrite = user?.role !== 'viewer';
 
-  useEffect(() => {
+  const loadOverview = useCallback(async () => {
+    setD(previous => ({ ...previous, loading: true, error: false }));
     const t = localStorage.getItem('token'); if (t) api.setToken(t);
-    (async () => {
+    try {
       // ONE aggregated, tenant-scoped request: zones with record counts and quota usage
-      const r = await api.get('/api/v1/overview').catch(() => null);
-      const ov = r?.data;
-      setD({ loading: false, error: !ov, zones: ov?.zones || [], zoneTotal: ov?.zones_total ?? 0, records: ov?.records_total ?? 0, tenants: ov?.tenants || [] });
-    })();
+      const { data: ov } = await api.get('/api/v1/overview');
+      setD({ loading: false, error: false, zones: ov?.zones || [], zoneTotal: ov?.zones_total ?? 0, records: ov?.records_total ?? 0, tenants: ov?.tenants || [] });
+    } catch {
+      setD({ loading: false, error: true, zones: [], zoneTotal: null, records: null, tenants: [] });
+    }
   }, []);
+
+  useEffect(() => { loadOverview(); }, [loadOverview]);
 
   const pending = (d.zones || []).filter((z) => z.status === 'pending');
   const recent = (d.zones || []).slice(0, 6);
@@ -43,14 +47,14 @@ export default function UserOverview() {
       <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
         <StatCard icon={Globe} label="Your zones" value={d.zoneTotal ?? '—'} to="/user/zones" loading={d.loading} />
         <StatCard icon={FileText} label="DNS records" value={d.records ?? '—'} hint="across your zones" loading={d.loading} />
-        <StatCard icon={ShieldCheck} label="Needs verification" value={pending.length} tone={pending.length ? 'warn' : 'ok'} hint={pending.length ? 'publish the TXT challenge' : 'all zones verified'} loading={d.loading} />
+        <StatCard icon={ShieldCheck} label="Needs verification" value={d.error ? '—' : pending.length} tone={pending.length ? 'warn' : 'ok'} hint={d.error ? 'status unavailable' : pending.length ? 'publish the TXT challenge' : 'all zones verified'} loading={d.loading} />
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         <div className="card xl:col-span-2">
           <div className="px-5 py-4 border-b border-line flex items-center justify-between"><h2 className="panel-title">Your zones</h2><Link to="/user/zones" className="text-xs text-muted hover:text-ink hover:underline">View all</Link></div>
-          {d.error ? <EmptyState title="Could not load your zones" description="Please try again in a moment." /> :
-            !d.loading && recent.length === 0 ? <EmptyState icon={Globe} title="No zones yet" description="Add your first domain to start serving DNS." action={canWrite && <Link to="/user/zones" className="btn-primary btn-sm">Add a zone</Link>} /> : (
+          {d.error ? <EmptyState title="Could not load your zones" description="Your DNS status is unavailable until the dashboard reconnects." action={<button type="button" className="btn-primary btn-sm" onClick={loadOverview}>Retry loading zones</button>} /> :
+            !d.loading && recent.length === 0 ? <EmptyState icon={Globe} title="No zones yet" description="Add your first domain, verify ownership, then configure its records." action={canWrite && <Link to="/user/zones" className="btn-primary btn-sm">Add a zone</Link>} /> : (
               <ul className="divide-y divide-line">
                 {d.loading && [0, 1, 2].map((i) => <li key={i} className="px-5 py-4"><div className="skeleton h-4 w-48" /></li>)}
                 {recent.map((z) => (
@@ -79,7 +83,7 @@ export default function UserOverview() {
           ))}
           <div className="card p-5">
             <h2 className="panel-title mb-3">Service status</h2>
-            <div className="flex items-center gap-2 text-sm text-ink"><CheckCircle2 className="w-4 h-4 text-success-500" />{pending.length ? `${pending.length} zone(s) not served yet` : 'Your zones are being served'}</div>
+            <div className="flex items-center gap-2 text-sm text-ink">{d.loading || d.error ? <Clock className="w-4 h-4 text-muted" /> : <CheckCircle2 className="w-4 h-4 text-success-500" />}{d.loading || d.error ? 'Zone status unavailable' : pending.length ? `${pending.length} zone(s) not served yet` : d.zoneTotal === 0 ? 'Add a zone to begin serving DNS' : 'Your zones are being served'}</div>
             <p className="text-xs text-muted mt-2 flex items-center gap-1.5"><Clock className="w-3.5 h-3.5" />Record changes are published automatically.</p>
           </div>
           <div className="card p-5">
