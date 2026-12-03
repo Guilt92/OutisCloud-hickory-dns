@@ -8633,8 +8633,12 @@ async fn main() -> std::io::Result<()> {
     };
 
     // audit retention (AUDIT_RETENTION_DAYS, default 365, 0 = keep forever)
-    let retention_env = std::env::var("AUDIT_RETENTION_DAYS").ok();
-    let retention_days = match ext::parse_audit_retention_days(retention_env.as_deref()) {
+    let retention_env = std::env::var("AUDIT_RETENTION_DAYS");
+    let retention_days = match match &retention_env {
+        Ok(value) => ext::parse_audit_retention_days(Some(value)),
+        Err(std::env::VarError::NotPresent) => ext::parse_audit_retention_days(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("AUDIT_RETENTION_DAYS must be valid UTF-8"),
+    } {
         Ok(days) => days,
         Err(message) => {
             eprintln!("{message}");
