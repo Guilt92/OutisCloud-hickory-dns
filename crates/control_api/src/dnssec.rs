@@ -968,10 +968,40 @@ pub async fn complete_rollover(
             .json(serde_json::json!({"error": "cannot_retire_new_key"}));
     }
     let file: String = victim.get(1);
-    if let Err(e) = data.db.execute(
-        "UPDATE dnssec_keys SET status = 'retired', retired_at = now() WHERE CAST(zone_id AS varchar) = $1 AND key_tag = $2 AND status <> 'retired'", &[&zone_id, &body.retire_key_tag]).await { return db_err("retire", &e); }
-    // the remaining key becomes the single active key
-    let _ = data.db.execute("UPDATE dnssec_keys SET status = 'active' WHERE CAST(zone_id AS varchar) = $1 AND status = 'new'", &[&zone_id]).await;
+    let tag = body.retire_key_tag;
+    let domain = &access.domain;
+    let id = &zone_id;
+    let transition = data.db.run_transaction(3, |client| async move {
+        let retired = client.execute(
+            "UPDATE dnssec_keys SET status = 'retired', retired_at = now()
+             WHERE zone_id = $1::text::uuid AND key_tag = $2 AND status = 'active'
+               AND EXISTS (SELECT 1 FROM dnssec_keys WHERE zone_id = $1::text::uuid AND status = 'new')",
+            &[id, &tag],
+        ).await?;
+        if retired == 0 {
+            return Ok(false);
+        }
+        client.execute(
+            "UPDATE dnssec_keys SET status = 'active' WHERE zone_id = $1::text::uuid AND status = 'new'",
+            &[id],
+        ).await?;
+        client.execute(
+            "INSERT INTO publication_outbox (zone_domain, last_error)
+             VALUES ($1, 'DNSSEC retirement pending publication')
+             ON CONFLICT (zone_domain) DO UPDATE SET status = 'pending', attempts = 0,
+               next_attempt = now(), updated_at = clock_timestamp(), last_error = EXCLUDED.last_error",
+            &[domain],
+        ).await?;
+        Ok(true)
+    }).await;
+    match transition {
+        Ok(true) => {}
+        Ok(false) => {
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({"error": "dnssec_key_state_changed"}));
+        }
+        Err(error) => return db_err("complete rollover", &error),
+    }
     let warn_pub = publish(&data, &access.domain).await;
     // keep the retired private key (renamed) rather than deleting it: it may be needed to explain old signatures / undo
     if warn_pub.is_none() {
