@@ -53,6 +53,7 @@ jobs:
       - name: UI install, lint, route contract and build
         run: |
           npm --prefix web/ui ci --legacy-peer-deps
+          npm --prefix web/ui audit --audit-level=moderate
           npm --prefix web/ui run lint
           npm --prefix web/ui run test:routes
           npm --prefix web/ui run build
