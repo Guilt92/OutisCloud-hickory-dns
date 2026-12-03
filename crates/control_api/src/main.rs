@@ -638,7 +638,7 @@ async fn publication_retry_once(
     db: &Arc<Pool>,
 ) -> Result<bool, tokio_postgres::Error> {
     let due = db.query(
-            "WITH due AS (SELECT zone_domain FROM publication_outbox WHERE status='pending' AND next_attempt <= now() ORDER BY next_attempt FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE publication_outbox o SET attempts=o.attempts+1,status=CASE WHEN o.attempts >= 9 THEN 'failed' ELSE 'pending' END,next_attempt=now()+LEAST(300, power(2, LEAST(o.attempts,8))::int)*interval '1 second',updated_at=now() FROM due WHERE o.zone_domain=due.zone_domain RETURNING o.zone_domain,o.attempts",
+            "WITH due AS (SELECT zone_domain FROM publication_outbox WHERE status='pending' AND next_attempt <= now() ORDER BY next_attempt FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE publication_outbox o SET attempts=o.attempts+1,status=CASE WHEN o.attempts >= 9 THEN 'failed' ELSE 'pending' END,next_attempt=now()+LEAST(300, power(2, LEAST(o.attempts,8))::int)*interval '1 second',updated_at=now() FROM due WHERE o.zone_domain=due.zone_domain RETURNING o.zone_domain,o.attempts,o.xmin::text",
             &[],
         ).await?.into_iter().next();
     let Some(due) = due else {
@@ -646,12 +646,15 @@ async fn publication_retry_once(
     };
     let domain: String = due.get(0);
     let attempts: i32 = due.get(1);
+    // A replacement job can be queued while files are being regenerated.
+    // Only acknowledge the PostgreSQL row version this worker claimed.
+    let claim: String = due.get(2);
     match publish_current(dns, db, Some(&domain)).await {
         Ok(()) => {
             if let Err(error) = db
                 .execute(
-                    "DELETE FROM publication_outbox WHERE zone_domain=$1",
-                    &[&domain],
+                    "DELETE FROM publication_outbox WHERE zone_domain=$1 AND xmin::text=$2",
+                    &[&domain, &claim],
                 )
                 .await
             {
@@ -667,8 +670,8 @@ async fn publication_retry_once(
                 attempts, domain, error
             );
             db.execute(
-                "UPDATE publication_outbox SET last_error=$2,updated_at=now() WHERE zone_domain=$1",
-                &[&domain, &error],
+                "UPDATE publication_outbox SET last_error=$2,updated_at=now() WHERE zone_domain=$1 AND xmin::text=$3",
+                &[&domain, &error, &claim],
             )
             .await?;
         }
