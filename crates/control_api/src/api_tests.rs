@@ -8911,6 +8911,42 @@ async fn zone_lifecycle_suspend_and_activate() {
 }
 
 #[actix_web::test]
+async fn scheduled_dnssec_prepublishes_once_and_queues_publication() {
+    let Some(env) = setup().await else { return };
+    let app = app!(env);
+    let token = env.token(&env.admin, "admin");
+    let zone = make_zone(&env, &app, &token, "scheduled-rollover.example").await;
+    let (status, _, raw) = call!(
+        app,
+        post,
+        &format!("/api/v1/zones/{zone}/dnssec/enable"),
+        Some(&token),
+        j(serde_json::json!({"algorithm":"ED25519"}))
+    );
+    assert_eq!(status, 201, "{raw}");
+    dnssec::prepublish_due_keys(&env.state, 30).await.unwrap();
+    let sql =
+        "SELECT status, algorithm FROM dnssec_keys WHERE zone_id = $1::text::uuid ORDER BY status";
+    assert_eq!(env.state.db.query(sql, &[&zone]).await.unwrap().len(), 1);
+    env.state.db.execute(
+        "UPDATE dnssec_keys SET created_at = now() - interval '31 days' WHERE zone_id = $1::text::uuid",
+        &[&zone],
+    ).await.unwrap();
+    dnssec::prepublish_due_keys(&env.state, 30).await.unwrap();
+    dnssec::prepublish_due_keys(&env.state, 30).await.unwrap();
+    let rows = env.state.db.query(sql, &[&zone]).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<_, String>(0), "active");
+    assert_eq!(rows[1].get::<_, String>(0), "new");
+    assert_eq!(rows[1].get::<_, String>(1), "ED25519");
+    let queued = env.state.db.query_one(
+        "SELECT status FROM publication_outbox WHERE zone_domain = 'scheduled-rollover.example'", &[],
+    ).await.unwrap();
+    assert_eq!(queued.get::<_, String>(0), "pending");
+    env.cleanup().await;
+}
+
+#[actix_web::test]
 async fn dnssec_key_generation_is_unique_under_concurrent_inserts() {
     let Some(env) = setup().await else { return };
     let app = app!(env);

@@ -668,18 +668,110 @@ async fn add_key(
         warn!("dnssec: cannot write key file {:?}: {}", path, e);
         HttpResponse::InternalServerError().json(serde_json::json!({"error": "cannot write the key file; check DNS directory permissions"}))
     })?;
-    let res = data.db.execute(
-        "INSERT INTO dnssec_keys (id, zone_id, key_tag, algorithm, public_key, key_file, status) VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7)",
-        &[&Uuid::new_v4().to_string(), &zone_id, &(key.key_tag as i32), &algorithm_name(algorithm), &data_encoding::BASE64.encode(&key.public_key), &file, &status],
-    ).await;
-    if let Err(e) = res {
+    let res = data
+        .db
+        .query_one(
+            "WITH eligible AS (
+             SELECT id, domain FROM zones WHERE id = $2::text::uuid AND domain = $8
+               AND ($7 <> 'new' OR dnssec_enabled) FOR UPDATE
+         ), inserted AS (
+             INSERT INTO dnssec_keys (id, zone_id, key_tag, algorithm, public_key, key_file, status)
+             SELECT $1::text::uuid, id, $3, $4, $5, $6, $7 FROM eligible RETURNING zone_id
+         ), queued AS (
+         INSERT INTO publication_outbox (zone_domain, last_error)
+         SELECT domain, 'DNSSEC replacement key pending publication'
+         FROM eligible JOIN inserted ON inserted.zone_id = eligible.id WHERE $7 = 'new'
+         ON CONFLICT (zone_domain) DO UPDATE SET status = 'pending', attempts = 0,
+             next_attempt = now(), updated_at = clock_timestamp(), last_error = EXCLUDED.last_error
+         ) SELECT count(*) FROM inserted",
+            &[
+                &Uuid::new_v4().to_string(),
+                &zone_id,
+                &(key.key_tag as i32),
+                &algorithm_name(algorithm),
+                &data_encoding::BASE64.encode(&key.public_key),
+                &file,
+                &status,
+                &domain,
+            ],
+        )
+        .await;
+    if res.as_ref().is_ok_and(|row| row.get::<_, i64>(0) == 0) {
         let _ = std::fs::remove_file(&path);
+        return Err(
+            HttpResponse::Conflict().json(serde_json::json!({"error": "dnssec_key_state_changed"}))
+        );
+    }
+    if let Err(e) = res {
+        // A lost connection can leave the commit outcome unknown.
+        if e.code().is_some() {
+            let _ = std::fs::remove_file(&path);
+        }
         if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) {
             return Err(HttpResponse::Conflict().json(serde_json::json!({"error": "dnssec_key_state_changed", "details": "another key operation completed first; refresh the zone and retry"})));
         }
         return Err(db_err("insert key", &e));
     }
     Ok(key)
+}
+
+/// Start replacement CSKs on an operator-configured age threshold. Both keys
+/// remain in service until the operator confirms the parent DS transition.
+pub(crate) async fn prepublish_due_keys(
+    data: &AppState,
+    days: i32,
+) -> Result<(), tokio_postgres::Error> {
+    let rows = data
+        .db
+        .query(
+            "SELECT z.id::text, z.domain, k.algorithm
+         FROM zones z JOIN dnssec_keys k ON k.zone_id = z.id
+         WHERE z.dnssec_enabled AND k.status = 'active'
+           AND k.created_at <= now() - ($1::int * interval '1 day')
+           AND NOT EXISTS (SELECT 1 FROM dnssec_keys n WHERE n.zone_id = z.id AND n.status = 'new')
+         ORDER BY k.created_at, z.id LIMIT 50",
+            &[&days],
+        )
+        .await?;
+    for row in rows {
+        let (id, domain, algorithm): (String, String, String) =
+            (row.get(0), row.get(1), row.get(2));
+        if let Some(algorithm) = parse_algorithm(&algorithm) {
+            if let Err(response) = add_key(data, &id, &domain, algorithm, "new").await {
+                warn!(
+                    "scheduled DNSSEC prepublication for {} returned {}",
+                    id,
+                    response.status()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn spawn_rollover_worker(data: AppState) {
+    let Ok(value) = std::env::var("DNSSEC_ROLLOVER_DAYS") else {
+        return;
+    };
+    let Some(days) = value
+        .parse::<i32>()
+        .ok()
+        .filter(|days| (1..=36500).contains(days))
+    else {
+        warn!("DNSSEC_ROLLOVER_DAYS must be between 1 and 36500");
+        return;
+    };
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = prepublish_due_keys(&data, days).await {
+                warn!(
+                    "scheduled DNSSEC prepublication failed: {}",
+                    full_error_string(&error)
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        }
+    });
 }
 
 pub async fn enable_dnssec(

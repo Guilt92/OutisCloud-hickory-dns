@@ -8667,6 +8667,7 @@ async fn main() -> std::io::Result<()> {
     tenants::spawn_collector(app_state.db.clone(), app_state.dns_metrics_url.clone());
     automation::recover_jobs(&app_state.db).await;
     automation::spawn_job_worker(app_state.clone());
+    dnssec::spawn_rollover_worker(app_state.clone());
     automation::spawn_webhook_worker(app_state.db.clone());
     health::spawn_health_worker(app_state.db.clone());
     tokio::spawn(publication_retry_worker(
