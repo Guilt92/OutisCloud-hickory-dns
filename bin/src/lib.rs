@@ -1278,8 +1278,10 @@ async fn refresh_secondary(
     config_path: &Path,
     zone_dir: &Path,
 ) -> Result<bool, String> {
-    let config = Config::read_config(config_path)
+    let published_config = fs::read_to_string(config_path)
         .map_err(|error| format!("could not read active config: {error}"))?;
+    let config = Config::from_toml(&published_config)
+        .map_err(|error| format!("could not parse active config: {error}"))?;
     let zone = config
         .zones
         .into_iter()
@@ -1326,7 +1328,20 @@ async fn refresh_secondary(
         let result = fetch_zone_axfr(&master, requested_zone.clone().into(), zone_dir)
             .await
             .and_then(|records| {
-                let changed = atomically_install_axfr(&requested_zone, &destination, &records)?;
+                let changed = atomically_install_axfr_if_current(
+                    &requested_zone,
+                    &destination,
+                    &records,
+                    || {
+                        if fs::read_to_string(config_path)
+                            .is_ok_and(|text| text == published_config)
+                        {
+                            Ok(())
+                        } else {
+                            Err("active configuration changed during AXFR".into())
+                        }
+                    },
+                )?;
                 serial = records.first().and_then(|record| match record.data() {
                     RData::SOA(soa) => Some(soa.serial()),
                     _ => None,
@@ -1561,10 +1576,20 @@ fn axfr_content_without_signatures<'a>(sets: impl Iterator<Item = &'a RecordSet>
     records
 }
 
+#[cfg(test)]
 fn atomically_install_axfr(
     zone: &Name,
     destination: &Path,
     records: &[Record],
+) -> Result<bool, String> {
+    atomically_install_axfr_if_current(zone, destination, records, || Ok(()))
+}
+
+fn atomically_install_axfr_if_current(
+    zone: &Name,
+    destination: &Path,
+    records: &[Record],
+    check_configuration: impl FnOnce() -> Result<(), String>,
 ) -> Result<bool, String> {
     if records.len() < 2 {
         return Err(String::from("AXFR did not contain SOA transfer boundaries"));
@@ -1634,6 +1659,7 @@ fn atomically_install_axfr(
         .map_err(|error| format!("open AXFR installation lock: {error}"))?;
     lock.try_lock()
         .map_err(|error| format!("acquire AXFR installation lock: {error}"))?;
+    check_configuration()?;
     let old_records = match fs::read_to_string(destination) {
         Ok(old) => ZoneParser::new(old, None, Some(zone.clone()))
             .parse()
@@ -2256,6 +2282,11 @@ stores = {{ type = "file", zone_path = "example.zone" }}
         );
         assert_eq!(fs::read(&path).unwrap(), last_known_good);
         drop(lock);
+        let changed = atomically_install_axfr_if_current(&zone, &path, &newer, || {
+            Err("active configuration changed during AXFR".into())
+        });
+        assert!(changed.is_err());
+        assert_eq!(fs::read(&path).unwrap(), last_known_good);
 
         assert!(!atomically_install_axfr(&zone, &path, &transfer_records(2, "192.0.2.2")).unwrap());
         assert!(atomically_install_axfr(&zone, &path, &transfer_records(2, "192.0.2.99")).is_err());

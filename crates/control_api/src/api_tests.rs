@@ -10425,6 +10425,18 @@ key_name = "secondary-a.example."
             .unwrap()
             .contains("managed-secondary.example")
     );
+    assert!(!transfer_file.exists());
+    let prefix = format!("{}.", transfer_file.file_name().unwrap().to_string_lossy());
+    let archived = std::fs::read_dir(env.dir.path().join(".orphaned"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .expect("retired snapshot is retained in quarantine");
+    assert!(
+        std::fs::read_to_string(archived.path())
+            .unwrap()
+            .contains(" 42 5 5 30 5")
+    );
     env.cleanup().await;
 }
 

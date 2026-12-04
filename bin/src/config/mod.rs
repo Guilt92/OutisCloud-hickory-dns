@@ -218,7 +218,7 @@ impl Config {
     }
 
     /// Read a [`Config`] from the given TOML string.
-    fn from_toml(toml: &str) -> Result<Self, ConfigError> {
+    pub(crate) fn from_toml(toml: &str) -> Result<Self, ConfigError> {
         Ok(toml::from_str(toml)?)
     }
 }

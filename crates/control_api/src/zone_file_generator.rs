@@ -614,6 +614,9 @@ pub fn generate_full_with_transfer_policies(
         ));
     }
 
+    let secondary_dir = std::env::var_os("HICKORY_SECONDARY_DIR").map(std::path::PathBuf::from);
+    let mut expected_secondary_files = HashSet::new();
+
     // Build TOML configuration
     let mut toml_builder = TomlConfigBuilder::from_env();
     toml_builder.set_directory(base_dir);
@@ -627,7 +630,8 @@ pub fn generate_full_with_transfer_policies(
             anyhow::bail!("secondary zone {domain} has invalid primary endpoints");
         }
         let path = secondary_zone_path(base_path, &id);
-        let file = if std::env::var_os("HICKORY_SECONDARY_DIR").is_some() {
+        expected_secondary_files.insert(secondary_zone_filename(&id));
+        let file = if secondary_dir.is_some() {
             anyhow::ensure!(path.is_absolute(), "HICKORY_SECONDARY_DIR must be absolute");
             fs::create_dir_all(path.parent().expect("secondary file parent"))?;
             path.to_str()
@@ -792,6 +796,12 @@ pub fn generate_full_with_transfer_policies(
         sync_parent_dir(&named_path);
     }
 
+    let snapshot_dir = secondary_dir.as_deref().unwrap_or(base_path);
+    expected_secondary_files.extend(expected_files.iter().cloned());
+    if let Err(error) = quarantine_secondary_snapshots(snapshot_dir, &expected_secondary_files) {
+        warn!("could not quarantine retired secondary snapshots: {error}");
+    }
+
     // Only after the new configuration is live is it safe to quarantine zone
     // files that no longer belong to any zone. If the TOML write above failed,
     // the old files (still referenced by the old named.toml) stay untouched.
@@ -801,6 +811,7 @@ pub fn generate_full_with_transfer_policies(
         if entry.file_type()?.is_file() {
             if let Some(name) = entry.file_name().to_str() {
                 if name.starts_with("zone.")
+                    && !is_secondary_snapshot(name)
                     && !name.ends_with(".tmp")
                     && !expected_files.contains(name)
                 {
@@ -828,6 +839,49 @@ pub fn generate_full_with_transfer_policies(
         );
     }
     Ok(report)
+}
+
+fn is_secondary_snapshot(name: &str) -> bool {
+    name.strip_prefix("zone.secondary.")
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+fn quarantine_secondary_snapshots(
+    directory: &Path,
+    expected: &HashSet<String>,
+) -> std::io::Result<()> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_secondary_snapshot(name) || expected.contains(name) || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let status = directory.join(".secondary-status").join(name);
+        fs::create_dir_all(&status)?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(status.join("install.lock"))?;
+        lock.lock()?;
+        let archive = directory.join(".orphaned");
+        fs::create_dir_all(&archive)?;
+        let target = archive.join(format!("{name}.{}", uuid::Uuid::new_v4()));
+        match fs::rename(entry.path(), target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Fetch every zone, record, geo rule and nameserver. Any database error is
