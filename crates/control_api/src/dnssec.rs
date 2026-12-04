@@ -21,6 +21,18 @@
 //! GeoDNS and DNSSEC are mutually exclusive per zone: geo answers are
 //! synthesised per client and cannot carry a valid pre-computed signature.
 
+#[path = "dnssec_retirement.rs"]
+mod retirement;
+pub use retirement::spawn_retirement_worker;
+#[cfg(test)]
+pub(crate) async fn scan_retirement_for_test(
+    data: &AppState,
+    resolver: std::net::SocketAddr,
+    ceiling: i32,
+) -> Result<(), tokio_postgres::Error> {
+    retirement::retire_due_keys(data, resolver, ceiling).await
+}
+
 use super::*;
 use hickory_proto::dnssec::{
     Algorithm, DigestType, PublicKey, PublicKeyBuf, SigningKey,
@@ -262,6 +274,16 @@ pub const SCHEMA: &str = "
         checked_at TIMESTAMPTZ NOT NULL,
         state_since TIMESTAMPTZ NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS dnssec_retirement_observations (
+        zone_id UUID PRIMARY KEY REFERENCES zones(id) ON DELETE CASCADE,
+        domain TEXT NOT NULL,
+        active_key_id UUID NOT NULL,
+        replacement_key_id UUID NOT NULL,
+        resolver TEXT NOT NULL,
+        cache_seconds INTEGER NOT NULL,
+        checked_at TIMESTAMPTZ NOT NULL,
+        eligible_since TIMESTAMPTZ
+    );
 ";
 
 // ---------------------------------------------------------------------------
@@ -271,6 +293,18 @@ pub const SCHEMA: &str = "
 #[derive(Deserialize, Default)]
 pub struct EnableReq {
     pub algorithm: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RolloverReq {
+    algorithm: Option<String>,
+    emergency: Option<EmergencyRollover>,
+}
+
+#[derive(Deserialize)]
+struct EmergencyRollover {
+    compromised_key_tag: i32,
+    incident_reference: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -1029,7 +1063,7 @@ pub async fn enable_dnssec(
 
 pub async fn rollover_dnssec(
     path: web::Path<String>,
-    body: Option<web::Json<EnableReq>>,
+    body: Option<web::Json<RolloverReq>>,
     data: web::Data<AppState>,
     req: HttpRequest,
 ) -> impl Responder {
@@ -1057,43 +1091,83 @@ pub async fn rollover_dnssec(
         return HttpResponse::Conflict()
             .json(serde_json::json!({"error": "DNSSEC is not enabled for this zone"}));
     }
-    let n: i64 = data.db.query_one("SELECT count(*) FROM dnssec_keys WHERE CAST(zone_id AS varchar) = $1 AND status <> 'retired'", &[&zone_id]).await.map(|r| r.get(0)).unwrap_or(0);
-    if n >= 2 {
+    let keys = match data
+        .db
+        .query(
+            "SELECT key_tag, algorithm, status FROM dnssec_keys
+         WHERE zone_id = $1::text::uuid AND status IN ('active', 'new') ORDER BY status",
+            &[&zone_id],
+        )
+        .await
+    {
+        Ok(keys) => keys,
+        Err(error) => return db_err("read DNSSEC rollover keys", &error),
+    };
+    let Some(active) = keys.first().filter(|row| row.get::<_, &str>(2) == "active") else {
+        return HttpResponse::Conflict()
+            .json(serde_json::json!({"error":"dnssec_active_key_missing"}));
+    };
+    let emergency = body.as_ref().and_then(|body| body.emergency.as_ref());
+    let active_tag: i32 = active.get(0);
+    if let Some(incident) = emergency {
+        let reference = incident.incident_reference.trim();
+        if reference.is_empty() || reference.len() > 200 || reference.chars().any(char::is_control)
+        {
+            return HttpResponse::BadRequest()
+                .json(serde_json::json!({"error":"invalid_dnssec_incident_reference"}));
+        }
+        if incident.compromised_key_tag != active_tag {
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({"error":"dnssec_compromised_key_must_be_active"}));
+        }
+    } else if keys.len() >= 2 {
         return HttpResponse::Conflict().json(
             serde_json::json!({"error": "a rollover is already in progress; complete it first"}),
         );
     }
-    let alg_s = match body.and_then(|b| b.algorithm.clone()) {
-        Some(algorithm) => algorithm,
-        None => data
-            .db
-            .query_opt(
-                "SELECT algorithm FROM dnssec_keys WHERE CAST(zone_id AS varchar) = $1 \
-                 AND status <> 'retired' ORDER BY created_at DESC LIMIT 1",
-                &[&zone_id],
-            )
-            .await
-            .ok()
-            .flatten()
-            .map(|row| row.get::<_, String>(0))
-            .unwrap_or_else(|| DEFAULT_ALGORITHM.to_string()),
-    };
-    let Some(algorithm) = parse_algorithm(&alg_s) else {
+
+    let existing_replacement = keys.get(1);
+    let algorithm = body
+        .as_ref()
+        .and_then(|body| body.algorithm.as_deref())
+        .unwrap_or_else(|| existing_replacement.unwrap_or(active).get(1));
+    let Some(algorithm) = parse_algorithm(algorithm) else {
         return HttpResponse::BadRequest()
             .json(serde_json::json!({"error": "unsupported algorithm"}));
     };
-    if let Err(r) = add_key(&data, &zone_id, &access.domain, algorithm, "new").await {
-        return r;
+    if let Some(replacement) = existing_replacement {
+        if parse_algorithm(replacement.get(1)) != Some(algorithm) {
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({"error":"dnssec_replacement_algorithm_already_set"}));
+        }
+    } else if let Err(response) = add_key(&data, &zone_id, &access.domain, algorithm, "new").await {
+        return response;
     }
+
     let warn_pub = publish(&data, &access.domain).await;
+    let (action, details) = match emergency {
+        Some(incident) => (
+            "dnssec_emergency_rollover",
+            serde_json::json!({
+                "algorithm": algorithm_name(algorithm),
+                "compromised_key_tag": active_tag,
+                "incident_reference": incident.incident_reference.trim(),
+                "replacement_reused": existing_replacement.is_some(),
+            }),
+        ),
+        None => (
+            "dnssec_rollover",
+            serde_json::json!({"algorithm": algorithm_name(algorithm)}),
+        ),
+    };
     audit(
         &data.db,
         Some(&tok.claims.sub),
-        "dnssec_rollover",
+        action,
         "zone",
         Some(zone_id.clone()),
         &req,
-        serde_json::json!({"algorithm": algorithm_name(algorithm)}),
+        details,
     )
     .await;
     match describe(&data.db, &zone_id, &access.domain).await {
@@ -1101,7 +1175,11 @@ pub async fn rollover_dnssec(
             if let Some(w) = warn_pub {
                 v["publish_warning"] = serde_json::json!(w);
             }
-            HttpResponse::Created().json(v)
+            if existing_replacement.is_some() {
+                HttpResponse::Ok().json(v)
+            } else {
+                HttpResponse::Created().json(v)
+            }
         }
         Err(r) => r,
     }

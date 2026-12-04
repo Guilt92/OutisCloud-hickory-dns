@@ -745,7 +745,7 @@ pub async fn txt_lookup(resolver: SocketAddr, name: &str) -> Result<Vec<String>,
 /// must come from the configured resolver and carry the matching transaction
 /// id; TXT values are joined into one string per record, NS names are returned
 /// lower-case without the trailing dot.
-async fn query_message(
+pub(crate) async fn query_message(
     resolver: SocketAddr,
     name: &str,
     rtype: hickory_proto::rr::RecordType,
@@ -754,6 +754,12 @@ async fn query_message(
     use hickory_proto::rr::Name;
     let mut msg = Message::query();
     msg.set_recursion_desired(true);
+    if matches!(
+        rtype,
+        hickory_proto::rr::RecordType::DS | hickory_proto::rr::RecordType::DNSKEY
+    ) {
+        msg.set_authentic_data(true);
+    }
     msg.add_query(Query::query(
         Name::from_utf8(format!("{}.", name.trim_end_matches('.'))).map_err(|e| e.to_string())?,
         rtype,

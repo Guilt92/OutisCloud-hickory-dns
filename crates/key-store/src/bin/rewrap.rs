@@ -32,17 +32,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.len() != 4 {
         return Err(
-            "usage: rewrap-dnssec-keys <source-dir> <new-dir> <old-key-file> <new-key-file>".into(),
+            "usage: rewrap-dnssec-keys <source-dir> <new-dir> <old-key-file> <new-key-file|--managed>".into(),
         );
     }
     let old_key = load_key(Path::new(&args[2]))?;
-    let new_key = load_key(Path::new(&args[3]))?;
-    let count = hickory_key_store::rewrap_directory(
-        Path::new(&args[0]),
-        Path::new(&args[1]),
-        &old_key,
-        &new_key,
-    )?;
+    let source = Path::new(&args[0]);
+    let destination = Path::new(&args[1]);
+    let count = if args[3] == "--managed" {
+        hickory_key_store::rewrap_directory_to_broker(source, destination, &old_key)?
+    } else {
+        let new_key = load_key(Path::new(&args[3]))?;
+        hickory_key_store::rewrap_directory(source, destination, &old_key, &new_key)?
+    };
     println!("rotated {count} DNSSEC key file(s) into a new directory");
     Ok(())
 }

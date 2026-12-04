@@ -83,3 +83,79 @@ the parent operator and incident lead; this service cannot change registrar
 delegation automatically. Rebuild affected secrets from the verified recovery
 set only after the compromised wrapping key has been replaced through the
 deployment's secret-management process.
+
+## Managed wrapping provider
+
+Set `DNSSEC_KEY_BROKER_SOCKET` on both the control API and the authoritative
+signer to the same deployment-managed Unix socket. Use a protected absolute
+directory with no group or other write access. Restrict socket access to the
+broker and the signing workload identities. Use separate socket authorization
+for services that need to wrap keys and services that only need to unwrap.
+The envelope client refuses plaintext keys in managed mode and requires the
+broker to open a managed envelope. Keep a distinct private mounted backup key
+for the existing recovery-archive format. Preserve the old wrapping key until
+all old-format keys and backup retention windows are accounted for.
+
+Protocol version 1 sends the bytes `ODKS`, version byte `1`, one operation byte
+(`1` for seal, `2` for open), a four-byte network-order payload size, and the
+payload. The broker replies with a status byte (`0` for success), a four-byte
+network-order payload size, and the result. Successful bodies are 1–65536 bytes.
+One connection handles one request. Transport or provider errors fail closed.
+Use authenticated encryption with a deployment- and purpose-specific context,
+bind decryption to approved immutable KMS key identities, and return a
+self-describing encrypted envelope that supports rotation of those identities.
+The broker must authorize local peers, bound concurrency and duration, and
+keep key material, credentials, and request bodies out of logs. Mount the
+broker socket and supply a workload identity with only the required Encrypt
+and Decrypt grants on the selected key. Restrict network access to the KMS
+endpoint and verify KMS audit events using the deployed identity.
+
+Use `rewrap-dnssec-keys SOURCE NEW OLD_KEY_FILE --managed` to prepare a new
+tree from local encrypted files. It authenticates source keys and verifies
+each broker seal/open round trip before installation. Verify the paired
+database recovery and signed-wire chain before activating the new tree.
+Managed archives still require a broker authorized for the archived KMS key
+versions. Test denied permissions, provider outage, provider key rotation,
+recovery with archived versions, and fail-closed signer startup before rollout.
+
+Managed wrapping protects keys at rest. The signing process receives software
+key bytes. A non-exporting HSM integration needs an adapter implementing
+`hickory_proto::dnssec::SigningKey`, plus persistent provider key handles and
+provisioning, lookup, retirement and recovery operations for those handles.
+The provider must support the configured algorithms, public-key export, DNSSEC
+wire signature formats, signed RRset throughput, and key-version retention.
+Validate provider-generated DNSKEY/DS values and signatures independently.
+The Unix broker interface alone does not provide non-exporting HSM signing.
+
+## Scheduled retirement and emergency rollover
+
+Use a dedicated DNSSEC-validating recursive resolver reachable on the API
+process's loopback interface (the same network namespace in containers). Its authenticated-data flag is trusted for this
+operation. Restrict its socket and host access and configure validation for
+the actual delegation chain. Set `DNSSEC_RETIRE_RESOLVER` and
+`DNSSEC_RETIRE_CACHE_SECONDS` only after establishing a ceiling for the old and
+new parent DS and child DNSKEY TTLs, including any resolver serve-stale exposure.
+Use the same ceiling across replicas. Keep the replacement DS stable at the
+parent once the old DS is withdrawn. The worker requires repeated replacement-
+only parent DS and dual DNSKEY observations, resets timing on failures or gaps,
+and keeps the retired private key available for recovery.
+
+For suspected compromise, start **Emergency rollover** with the active key
+tag and incident reference. It starts immediate replacement publication or
+reuses the current replacement. Publish the replacement DS at the registrar,
+validate the chain, remove the compromised DS, and allow cached DS and DNSKEY
+records to expire before retirement. If the replacement is compromised too,
+use the compromise recovery procedure and coordinate with the parent operator.
+
+For AWS, run `scripts/dnssec_aws_kms_broker.py` on Linux with Boto3 under a
+dedicated workload identity and use a symmetric `ENCRYPT_DECRYPT` key.
+Supply `--key-arn` with the immutable key ARN, `--deployment` with a stable
+non-secret identifier, and any retained keys with `--read-key-arn`.
+Grant Encrypt on the current key and Decrypt on the current and retained
+keys, conditioned on the broker's `Purpose` and `Deployment` encryption
+context. Authorize the API UID with `--seal-uid` and the signer and recovery
+UIDs with `--open-uid`. Set the socket directory's group to the relevant
+workload group and provision its lifecycle with the service manager. The
+broker verifies Linux peer UIDs and accepts only up to 4096 plaintext bytes.
+[AWS KMS Encrypt](https://docs.aws.amazon.com/boto3/latest/reference/services/kms/client/encrypt.html)
+[AWS KMS Decrypt](https://docs.aws.amazon.com/boto3/latest/reference/services/kms/client/decrypt.html)

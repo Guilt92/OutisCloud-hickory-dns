@@ -15,6 +15,17 @@ use ring::{
 };
 use std::{env, fs, io, path::Path};
 
+mod provider;
+pub use provider::KeyEnvelopeProvider;
+use provider::ManagedProvider;
+
+const MANAGED_MAGIC: &[u8] = b"OUTIS-DNSSEC-KEY\0\x02";
+const BROKER_ENV: &str = "DNSSEC_KEY_BROKER_SOCKET";
+
+fn managed_provider() -> Option<ManagedProvider> {
+    env::var_os(BROKER_ENV).map(|path| ManagedProvider(path.into()))
+}
+
 const MAGIC: &[u8] = b"OUTIS-DNSSEC-KEY\0\x01";
 const KEY_ENV: &str = "DNSSEC_KEY_ENCRYPTION_KEY";
 const KEY_FILE_ENV: &str = "DNSSEC_KEY_ENCRYPTION_KEY_FILE";
@@ -166,8 +177,14 @@ pub fn decrypt_with_key(envelope: &[u8], key_bytes: &[u8; 32]) -> Result<Vec<u8>
 /// Encrypt for storage when a wrapping key is configured. Legacy deployments
 /// remain readable until they set `DNSSEC_REQUIRE_ENCRYPTED_KEYS=true`.
 pub fn encrypt_configured(plaintext: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
+    if let Some(provider) = managed_provider() {
+        let ciphertext = provider.seal(plaintext)?;
+        let mut envelope = MANAGED_MAGIC.to_vec();
+        envelope.extend_from_slice(&ciphertext);
+        return Ok(envelope);
+    }
     match configured_key()? {
-        Some(key) => encrypt_with_key(plaintext, &key),
+        Some(key) => key.seal(plaintext),
         None if require_encryption() => Err(KeyStoreError::Configuration(format!(
             "{KEY_ENV} is required when {REQUIRE_ENV}=true"
         ))),
@@ -178,10 +195,19 @@ pub fn encrypt_configured(plaintext: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
 /// Decrypt versioned envelopes, or return a legacy plaintext key while
 /// migration is enabled. No key bytes or secret values are included in errors.
 pub fn decrypt_configured(stored: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
+    if let Some(ciphertext) = stored.strip_prefix(MANAGED_MAGIC) {
+        return managed_provider()
+            .ok_or_else(|| {
+                KeyStoreError::Configuration(format!(
+                    "{BROKER_ENV} is required to open managed DNSSEC keys"
+                ))
+            })?
+            .open(ciphertext);
+    }
     if !stored.starts_with(MAGIC) {
-        return if require_encryption() {
+        return if require_encryption() || managed_provider().is_some() {
             Err(KeyStoreError::Configuration(format!(
-                "plaintext DNSSEC key rejected because {REQUIRE_ENV}=true"
+                "plaintext DNSSEC key rejected by {REQUIRE_ENV} or the configured key broker"
             )))
         } else {
             Ok(stored.to_vec())
@@ -190,7 +216,7 @@ pub fn decrypt_configured(stored: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
     let key = configured_key()?.ok_or_else(|| {
         KeyStoreError::Configuration(format!("{KEY_ENV} is required to decrypt DNSSEC keys"))
     })?;
-    decrypt_with_key(stored, &key)
+    key.open(stored)
 }
 
 /// Atomically encrypt legacy key files in a key directory. Already encrypted
@@ -217,6 +243,38 @@ pub fn rewrap_directory(
             "new wrapping key must differ from old key".into(),
         ));
     }
+    rewrap_directory_with(source, destination, old_key, |plaintext| {
+        new_key.seal(plaintext)
+    })
+}
+
+/// Migrate authenticated local envelopes into a new managed-provider key tree.
+/// The broker must successfully authenticate every new envelope before it is installed.
+pub fn rewrap_directory_to_broker(
+    source: &Path,
+    destination: &Path,
+    old_key: &[u8; 32],
+) -> Result<usize, KeyStoreError> {
+    let provider = managed_provider().ok_or_else(|| {
+        KeyStoreError::Configuration(format!("{BROKER_ENV} is required for managed migration"))
+    })?;
+    rewrap_directory_with(source, destination, old_key, |plaintext| {
+        let ciphertext = provider.seal(plaintext)?;
+        if provider.open(&ciphertext)? != plaintext {
+            return Err(KeyStoreError::Crypto);
+        }
+        let mut envelope = MANAGED_MAGIC.to_vec();
+        envelope.extend_from_slice(&ciphertext);
+        Ok(envelope)
+    })
+}
+
+fn rewrap_directory_with(
+    source: &Path,
+    destination: &Path,
+    old_key: &[u8; 32],
+    seal: impl Fn(&[u8]) -> Result<Vec<u8>, KeyStoreError>,
+) -> Result<usize, KeyStoreError> {
     if fs::symlink_metadata(source)?.file_type().is_symlink() {
         return Err(KeyStoreError::Configuration(
             "source must be a regular directory".into(),
@@ -269,7 +327,7 @@ pub fn rewrap_directory(
             fs::create_dir_all(parent)?;
             #[cfg(unix)]
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-            atomic_replace(&target, &encrypt_with_key(bytes, new_key)?)?;
+            atomic_replace(&target, &seal(bytes)?)?;
         }
         Ok::<(), KeyStoreError>(())
     })();
@@ -532,7 +590,7 @@ fn migrate_directory_inner(
             continue;
         }
         let bytes = fs::read(&path)?;
-        if bytes.starts_with(MAGIC) {
+        if bytes.starts_with(MAGIC) || bytes.starts_with(MANAGED_MAGIC) {
             continue;
         }
         let envelope = encrypt_with_key(&bytes, key)?;

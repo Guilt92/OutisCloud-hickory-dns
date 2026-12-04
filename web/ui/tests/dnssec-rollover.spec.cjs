@@ -55,6 +55,15 @@ test('DNSSEC rollover carries the active algorithm and protects the replacement 
   await page.getByLabel('The replacement DS is published at the registrar and the old DS has expired from caches').check()
   await expect(retire).toBeEnabled()
 
+  const emergency = page.getByRole('button', { name: 'Emergency rollover', exact: true })
+  await expect(emergency).toBeDisabled()
+  await page.getByLabel('Incident reference for key 401').fill('DNS-42')
+  await emergency.click()
+  await page.getByRole('button', { name: 'Start emergency rollover', exact: true }).click()
+  await expect.poll(() => submitted).toEqual({
+    emergency: { compromised_key_tag: 401, incident_reference: 'DNS-42' },
+  })
+
   await page.getByLabel('Denial proof type').selectOption('nsec3')
   await page.getByLabel('NSEC3 salt').fill('a1b2')
   await page.getByLabel('NSEC3 iterations').fill('12')

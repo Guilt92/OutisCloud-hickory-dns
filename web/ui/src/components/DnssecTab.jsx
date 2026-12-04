@@ -11,6 +11,7 @@ export default function DnssecTab({ zone, canManage, onChanged }) {
   const [msg, setMsg] = React.useState(null)
   const [busy, setBusy] = React.useState(false)
   const [confirmDs, setConfirmDs] = React.useState(false)
+  const [incident, setIncident] = React.useState('')
   const [confirmRetireDs, setConfirmRetireDs] = React.useState(false)
   const [proofType, setProofType] = React.useState('nsec')
   const [nsec3Salt, setNsec3Salt] = React.useState('')
@@ -59,7 +60,8 @@ export default function DnssecTab({ zone, canManage, onChanged }) {
 
   if (!info) return <p className="text-sm text-muted">{msg ? msg.text : 'Loading…'}</p>
   const rolling = info.keys.length > 1
-  const currentAlgorithm = info.keys.find(k => k.status === 'active' || k.status === 'new')?.algorithm || algorithm
+  const activeKey = info.keys.find(k => k.status === 'active')
+  const currentAlgorithm = activeKey?.algorithm || algorithm
   return (
     <div className="space-y-3" data-testid="dnssec-tab">
       {msg && <div role={msg.bad ? 'alert' : 'status'} className={`text-sm px-3.5 py-2.5 rounded-[14px] border ${msg.bad ? 'border-danger-500/30 text-danger-600' : 'border-success-500/25 text-success-700'}`}>{msg.text}</div>}
@@ -125,6 +127,21 @@ export default function DnssecTab({ zone, canManage, onChanged }) {
 
       {info.enabled && canManage && !rolling && (
         <button className="btn-sm btn-ghost" disabled={busy} onClick={() => act('rollover', { algorithm: currentAlgorithm }, 'Rollover started - publish the new DS, then retire the old key')}>Start key rollover</button>
+      )}
+      {info.enabled && canManage && activeKey && (
+        <form className="border-t border-line pt-3 space-y-2" onSubmit={async (event) => {
+          event.preventDefault()
+          if (busy || !incident.trim()) return
+          if (await askConfirm({ title: 'Start emergency rollover?', message: 'Keep both signing keys in service while the registrar publishes the replacement DS and cached DS records expire.', confirmLabel: 'Start emergency rollover' })) {
+            await act('rollover', { emergency: { compromised_key_tag: activeKey.key_tag, incident_reference: incident.trim() } }, 'Emergency rollover started. Publish the replacement DS at the registrar.')
+          }
+        }}>
+          <label className="block text-xs">
+            Incident reference for key {activeKey.key_tag}
+            <input className="input mt-1" required maxLength={200} value={incident} onChange={(event) => setIncident(event.target.value)} />
+          </label>
+          <button type="submit" className="btn-sm btn-ghost text-danger-500" disabled={busy || !incident.trim()}>Emergency rollover</button>
+        </form>
       )}
       {info.enabled && canManage && (
         <div className="border-t border-line pt-3">

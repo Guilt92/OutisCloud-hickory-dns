@@ -9070,6 +9070,37 @@ async fn dnssec_rollover_carries_algorithm_and_protects_new_key() {
     );
     let new_tag = body["keys"][1]["key_tag"].as_i64().unwrap() as i32;
 
+    let active_tag = body["keys"][0]["key_tag"].as_i64().unwrap() as i32;
+    let (st, body, raw) = call!(
+        app,
+        post,
+        &format!("/api/v1/zones/{zid}/dnssec/rollover"),
+        Some(&t),
+        j(
+            serde_json::json!({"emergency":{"compromised_key_tag":new_tag,"incident_reference":"DNS-1"}})
+        )
+    );
+    assert_eq!(st, 409, "{raw}");
+    assert_eq!(body["error"], "dnssec_compromised_key_must_be_active");
+    let (st, body, raw) = call!(
+        app,
+        post,
+        &format!("/api/v1/zones/{zid}/dnssec/rollover"),
+        Some(&t),
+        j(
+            serde_json::json!({"emergency":{"compromised_key_tag":active_tag,"incident_reference":"DNS-1"}})
+        )
+    );
+    assert_eq!(st, 200, "{raw}");
+    assert_eq!(body["keys"].as_array().unwrap().len(), 2);
+    assert_eq!(body["keys"][1]["key_tag"], new_tag);
+    let logged: serde_json::Value = env.state.db.query_one(
+        "SELECT details FROM audit_logs WHERE resource_id=$1 AND action='dnssec_emergency_rollover'",
+        &[&zid],
+    ).await.unwrap().get(0);
+    assert_eq!(logged["incident_reference"], "DNS-1");
+    assert_eq!(logged["replacement_reused"], true);
+
     let (st, body, raw) = call!(
         app,
         post,
@@ -10121,5 +10152,148 @@ async fn parent_ds_poll_persists_transitions_and_resets_after_a_gap() {
     assert!(matched.1 > restarted.1);
     assert_eq!(matched.1, matched.2);
     assert_eq!(matched.3.unwrap().as_array().unwrap().len(), 1);
+    env.cleanup().await;
+}
+
+#[actix_web::test]
+async fn scheduled_dnssec_retirement_requires_fresh_authenticated_observations() {
+    use hickory_proto::{
+        dnssec::{
+            DigestType,
+            rdata::{DNSSECRData, DS},
+        },
+        op::Message,
+        rr::{RData, Record, RecordType},
+    };
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let Some(env) = setup().await else { return };
+    let app = app!(env);
+    let token = env.token(&env.admin, "admin");
+    let zone = make_zone(&env, &app, &token, "retirement-observations.example").await;
+    for operation in ["enable", "rollover"] {
+        let (status, _, raw) = call!(
+            app,
+            post,
+            &format!("/api/v1/zones/{zone}/dnssec/{operation}"),
+            Some(&token),
+            j(serde_json::json!({"algorithm":"ED25519"}))
+        );
+        assert_eq!(status, 201, "{raw}");
+    }
+    let db = &env.state.db;
+    let domain = hickory_proto::rr::Name::from_ascii("retirement-observations.example.").unwrap();
+    let keys: Vec<_> = db
+        .query(
+            "SELECT key_tag, algorithm, public_key, status FROM dnssec_keys
+         WHERE zone_id=$1::text::uuid ORDER BY status",
+            &[&zone],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            let algorithm = dnssec::parse_algorithm(row.get(1)).unwrap();
+            let public = data_encoding::BASE64
+                .decode(row.get::<_, &str>(2).as_bytes())
+                .unwrap();
+            let key = dnssec::dnskey_for(algorithm, &public);
+            let digest = key.to_digest(&domain, DigestType::SHA256).unwrap();
+            let ds = DS::new(
+                row.get::<_, i32>(0) as u16,
+                algorithm,
+                DigestType::SHA256,
+                digest.as_ref().to_vec(),
+            );
+            (key, ds)
+        })
+        .collect();
+    let old = keys[0].1.key_tag() as i32;
+    let replacement = keys[1].1.key_tag() as i32;
+    let mode = Arc::new(AtomicU8::new(1));
+    let state = mode.clone();
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let resolver = sock.local_addr().unwrap();
+    let responder = tokio::spawn(async move {
+        let mut bytes = [0; 1024];
+        while let Ok((size, peer)) = sock.recv_from(&mut bytes).await {
+            let query = Message::from_vec(&bytes[..size]).unwrap();
+            let question = &query.queries()[0];
+            let mode = state.load(Ordering::SeqCst);
+            let mut answer = Message::response(query.id(), query.op_code());
+            answer.set_authentic_data(mode != 0);
+            answer.add_query(question.clone());
+            let data = match question.query_type() {
+                RecordType::DS if mode == 2 => vec![
+                    DNSSECRData::DS(keys[0].1.clone()),
+                    DNSSECRData::DS(keys[1].1.clone()),
+                ],
+                RecordType::DS => vec![DNSSECRData::DS(keys[1].1.clone())],
+                RecordType::DNSKEY if mode == 3 => vec![DNSSECRData::DNSKEY(keys[0].0.clone())],
+                RecordType::DNSKEY => keys
+                    .iter()
+                    .map(|key| DNSSECRData::DNSKEY(key.0.clone()))
+                    .collect(),
+                _ => panic!("unexpected question"),
+            };
+            for record in data {
+                answer.add_answer(Record::from_rdata(
+                    domain.clone(),
+                    300,
+                    RData::DNSSEC(record),
+                ));
+            }
+            sock.send_to(&answer.to_vec().unwrap(), peer).await.unwrap();
+        }
+    });
+    let scan = || dnssec::scan_retirement_for_test(&env.state, resolver, 3600);
+    let zone_id = zone.as_str();
+    let age = |minutes: i32| async move {
+        db.execute(
+            "UPDATE dnssec_retirement_observations
+             SET checked_at = now() - ($2::int * interval '1 minute'),
+                 eligible_since = now() - interval '2 hours'
+             WHERE zone_id = $1::text::uuid",
+            &[&zone_id, &minutes],
+        )
+        .await
+        .unwrap();
+    };
+    let active =
+        || async {
+            db.query_one(
+            "SELECT key_tag FROM dnssec_keys WHERE zone_id = $1::text::uuid AND status='active'",
+            &[&zone],
+        ).await.unwrap().get::<_, i32>(0)
+        };
+    scan().await.unwrap();
+    assert_eq!(active().await, old);
+    for failure in [0, 2, 3] {
+        age(6).await;
+        mode.store(failure, Ordering::SeqCst);
+        scan().await.unwrap();
+        assert_eq!(active().await, old);
+    }
+    mode.store(1, Ordering::SeqCst);
+    age(11).await;
+    scan().await.unwrap();
+    assert_eq!(active().await, old);
+    age(6).await;
+    scan().await.unwrap();
+    assert_eq!(active().await, replacement);
+    let record = db
+        .query_one(
+            "SELECT status, retired_at IS NOT NULL FROM dnssec_keys
+         WHERE zone_id=$1::text::uuid AND key_tag=$2",
+            &[&zone, &old],
+        )
+        .await
+        .unwrap();
+    assert_eq!(record.get::<_, String>(0), "retired");
+    assert!(record.get::<_, bool>(1));
+    let queued = db.query_one(
+        "SELECT status FROM publication_outbox WHERE zone_domain='retirement-observations.example'", &[],
+    ).await.unwrap();
+    assert_eq!(queued.get::<_, String>(0), "pending");
+    responder.abort();
     env.cleanup().await;
 }
