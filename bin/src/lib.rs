@@ -381,7 +381,7 @@ impl DnsServer {
         let exit_flag = SyncArc::new(AtomicBool::new(false));
 
         let (notify_refresh_tx, mut notify_refresh_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (reload_tx, mut reload_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (reload_tx, mut reload_rx) = tokio::sync::mpsc::unbounded_channel::<ReloadReason>();
         let mut catalog = Catalog::new();
         catalog.set_notify_refresh_tx(notify_refresh_tx);
         let mut zone_fingerprints = HashMap::new();
@@ -567,7 +567,7 @@ impl DnsServer {
                         // filesystems. Explicitly reload the catalog after an
                         // installed transfer so serving state converges even
                         // when the watcher misses an atomic rename.
-                        let _ = reload_after_secondary_transfer.send(());
+                        let _ = reload_after_secondary_transfer.send(ReloadReason::Publication);
                     }
                     Ok(false) => {}
                     Err(error) => error!(%error, "secondary zone refresh after NOTIFY failed"),
@@ -715,7 +715,7 @@ impl DnsServer {
                     loop {
                         tick.tick().await;
                         tracing::info!("periodic reload to refresh DNSSEC signatures");
-                        if tx.send(()).is_err() {
+                        if tx.send(ReloadReason::Resign).is_err() {
                             break;
                         }
                     }
@@ -773,7 +773,7 @@ impl DnsServer {
                     !(n.ends_with(".tmp") || n.starts_with('.'))
                         && !p.components().any(|c| c.as_os_str() == ".orphaned")
                 });
-                if interesting && reload_tx.send(()).is_err() {
+                if interesting && reload_tx.send(ReloadReason::Publication).is_err() {
                     break;
                 }
             }
@@ -785,16 +785,20 @@ impl DnsServer {
             #[cfg(feature = "prometheus-metrics")]
             let reload_readiness = readiness.clone();
             tokio::spawn(async move {
-                while reload_rx.recv().await.is_some() {
+                while let Some(reason) = reload_rx.recv().await {
                     // debounce: a publication touches several files
                     tokio::time::sleep(StdDuration::from_millis(300)).await;
-                    while reload_rx.try_recv().is_ok() {}
+                    let mut resign = reason == ReloadReason::Resign;
+                    while let Ok(reason) = reload_rx.try_recv() {
+                        resign |= reason == ReloadReason::Resign;
+                    }
                     let reloaded = reload_zones(
                         &config_path,
                         &zonedir_for_reload,
                         &startup_fingerprint,
                         &nsid_final,
                         &handler,
+                        resign,
                         &|| token.cancel(),
                     )
                     .await;
@@ -847,6 +851,12 @@ impl DnsServer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReloadReason {
+    Publication,
+    Resign,
+}
+
 /// Debug rendering of everything in the config except the zones.
 fn listener_fingerprint(config: &mut Config) -> String {
     let zones = std::mem::take(&mut config.zones);
@@ -855,17 +865,44 @@ fn listener_fingerprint(config: &mut Config) -> String {
     fp
 }
 
-/// Fingerprint the first file store of a configured zone.
+/// Include configuration and dependencies that can change without rewriting
+/// the zone file, such as signing keys and the denial-of-existence policy.
 fn zone_config_fingerprint(zone: &ZoneConfig, zone_dir: &Path) -> Option<String> {
-    match &zone.zone_type_config {
-        ZoneTypeConfig::Primary(config) | ZoneTypeConfig::Secondary(config) => {
-            config.stores.iter().find_map(|store| match store {
-                ServerStoreConfig::File(file) => zone_fingerprint(&zone_dir.join(&file.zone_path)),
-                _ => None,
-            })
-        }
-        ZoneTypeConfig::External { .. } => None,
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let config = match &zone.zone_type_config {
+        ZoneTypeConfig::Primary(config) | ZoneTypeConfig::Secondary(config) => config,
+        ZoneTypeConfig::External { .. } => return None,
+    };
+    let zone_file = config.stores.iter().find_map(|store| match store {
+        ServerStoreConfig::File(file) => Some(zone_dir.join(&file.zone_path)),
+        _ => None,
+    })?;
+    let mut hash = DefaultHasher::new();
+    format!("{zone:?}").hash(&mut hash);
+    zone_fingerprint(&zone_file)?.hash(&mut hash);
+    #[cfg(feature = "__dnssec")]
+    for key in &config.keys {
+        zone_fingerprint(&key.key_path)?.hash(&mut hash);
     }
+    if let (true, Some(path)) = (
+        zone.geodns.as_ref().is_some_and(|geo| geo.enabled),
+        std::env::var_os("GEOIP_DB_PATH"),
+    ) {
+        zone_fingerprint(Path::new(&path)).hash(&mut hash);
+    }
+    Some(hash.finish().to_string())
+}
+
+fn should_resign(zone: &ZoneConfig, resign: bool) -> bool {
+    #[cfg(feature = "__dnssec")]
+    if let ZoneTypeConfig::Primary(config) | ZoneTypeConfig::Secondary(config) =
+        &zone.zone_type_config
+    {
+        return resign && !config.keys.is_empty();
+    }
+    let _ = (zone, resign);
+    false
 }
 
 /// Fingerprint a zone file so a reload can skip zones whose content did not change.
@@ -888,6 +925,7 @@ async fn reload_zones(
     startup_fingerprint: &str,
     nsid: &Option<NSIDPayload>,
     handler: &SwapHandler,
+    resign: bool,
     restart: &(dyn Fn() + Send + Sync),
 ) -> bool {
     let mut config = match Config::read_config(config_path) {
@@ -923,7 +961,8 @@ async fn reload_zones(
         let lower: hickory_server::proto::rr::LowerName = zone_name.clone().into();
         let fingerprint = zone_config_fingerprint(&zone, &zone_dir);
 
-        if fingerprint.is_some()
+        if !should_resign(&zone, resign)
+            && fingerprint.is_some()
             && fingerprint == handler.zone_fingerprint(&key)
             && serving.find(&lower).is_some()
         {
@@ -1180,7 +1219,7 @@ async fn secondary_refresh_loop(
     initial_refresh_succeeded: bool,
     config_path: PathBuf,
     zone_dir: PathBuf,
-    reload_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    reload_tx: tokio::sync::mpsc::UnboundedSender<ReloadReason>,
     handler: SwapHandler,
 ) {
     let modified_age = fs::metadata(&file)
@@ -1221,7 +1260,7 @@ async fn secondary_refresh_loop(
                     if changed || was_withdrawn {
                         // The transfer may be valid but carry the current serial.
                         // Only reload the serving catalog when the file changed.
-                        let _ = reload_tx.send(());
+                        let _ = reload_tx.send(ReloadReason::Publication);
                     }
                     break;
                 }
@@ -1859,6 +1898,62 @@ mod reload_fingerprint_tests {
         let second = zone_fingerprint(&path).expect("fingerprint");
         assert_ne!(first, second);
         assert_eq!(zone_fingerprint(&dir.path().join("missing.zone")), None);
+    }
+
+    #[cfg(feature = "__dnssec")]
+    #[test]
+    fn dnssec_key_and_proof_changes_invalidate_an_unchanged_zone_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("example.zone"), "zone fixture").unwrap();
+        let key = dir.path().join("first.pem");
+        let replacement = dir.path().join("second.pem");
+        std::fs::write(&key, "key fixture").unwrap();
+        std::fs::write(&replacement, "replacement fixture").unwrap();
+        let config = |security: &str| {
+            toml::from_str::<ZoneConfig>(&format!(
+                r#"zone = "example.test."
+zone_type = "Primary"
+stores = {{ type = "file", zone_path = "example.zone" }}
+{security}"#
+            ))
+            .unwrap()
+        };
+        let key_config = |path: &Path| {
+            format!(
+                r#"{{ key_path = "{}", algorithm = "ED25519" }}"#,
+                path.display()
+            )
+        };
+        let single = config(&format!("keys = [{}]", key_config(&key)));
+        let rollover = config(&format!(
+            "keys = [{}, {}]",
+            key_config(&key),
+            key_config(&replacement),
+        ));
+        let updated_proof = config(&format!(
+            "keys = [{}]\nnx_proof_kind = {{ nsec3 = {{ algorithm = \"SHA-1\", salt = [42], iterations = 1, opt_out = true }} }}",
+            key_config(&key),
+        ));
+        let original = zone_config_fingerprint(&single, dir.path()).unwrap();
+        assert_ne!(
+            zone_config_fingerprint(&rollover, dir.path()).unwrap(),
+            original
+        );
+        assert_ne!(
+            zone_config_fingerprint(&updated_proof, dir.path()).unwrap(),
+            original
+        );
+        assert!(should_resign(&single, true));
+        assert!(!should_resign(&single, false));
+        assert!(!should_resign(&config(""), true));
+
+        std::fs::write(&key, "new key material fixture").unwrap();
+        assert_ne!(
+            zone_config_fingerprint(&single, dir.path()).unwrap(),
+            original
+        );
+        std::fs::remove_file(key).unwrap();
+        assert!(zone_config_fingerprint(&single, dir.path()).is_none());
     }
 
     fn transfer_records(serial: u32, address: &str) -> Vec<Record> {

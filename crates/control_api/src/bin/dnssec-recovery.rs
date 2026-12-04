@@ -8,6 +8,10 @@ use std::{
 };
 
 use anyhow::{Context, bail};
+use hickory_proto::dnssec::{
+    Algorithm, PublicKey, PublicKeyBuf, crypto::signing_key_from_der, rdata::DNSKEY,
+};
+use rustls_pki_types::{PrivateKeyDer, pem::PemObject};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_postgres::{Client, IsolationLevel, NoTls};
@@ -219,8 +223,42 @@ fn validate_restored_active_key_paths(manifest: &Value, restored_dir: &Path) -> 
             bail!("restored active key path is not a regular file");
         }
         let bytes = fs::read(path)?;
-        hickory_key_store::decrypt_configured(&bytes)
+        let clear = hickory_key_store::decrypt_configured(&bytes)
             .context("restored active key failed authenticated decryption")?;
+        verify_signing_key(&clear, key).with_context(|| {
+            format!("restored active key {} failed verification", name.display())
+        })?;
+    }
+    Ok(())
+}
+
+fn verify_signing_key(bytes: &[u8], metadata: &Value) -> anyhow::Result<()> {
+    let algorithm = match metadata["algorithm"].as_str() {
+        Some("ECDSAP256SHA256") => Algorithm::ECDSAP256SHA256,
+        Some("ECDSAP384SHA384") => Algorithm::ECDSAP384SHA384,
+        Some("ED25519") => Algorithm::ED25519,
+        _ => bail!("unsupported DNSSEC algorithm in key metadata"),
+    };
+    let private = PrivateKeyDer::from_pem_slice(bytes).context("read DNSSEC private key PEM")?;
+    let signing = signing_key_from_der(&private, algorithm).context("decode DNSSEC signing key")?;
+    let public = signing
+        .to_public_key()
+        .context("derive DNSSEC public key")?;
+    let expected = metadata["public_key"]
+        .as_str()
+        .context("missing DNSSEC public key")?;
+    if data_encoding::BASE64.encode(public.public_bytes()) != expected {
+        bail!("private key does not match the database public key");
+    }
+    let dnskey = DNSKEY::new(
+        true,
+        true,
+        false,
+        PublicKeyBuf::new(public.public_bytes().to_vec(), algorithm),
+    );
+    let tag = dnskey.calculate_key_tag().context("calculate DNSKEY tag")?;
+    if metadata["key_tag"].as_u64() != Some(u64::from(tag)) {
+        bail!("DNSKEY tag does not match the database key tag");
     }
     Ok(())
 }
@@ -268,5 +306,39 @@ mod tests {
         let outside = json!({"keys":[{"status":"active","key_file":temp.path().join("outside.pem").to_string_lossy()}]});
         fs::write(temp.path().join("outside.pem"), b"outside").unwrap();
         assert!(validate_active_key_paths(&outside, &root).is_err());
+    }
+
+    #[test]
+    fn rejects_a_valid_private_key_that_differs_from_the_database_key() {
+        use hickory_proto::dnssec::{SigningKey, crypto::Ed25519SigningKey};
+
+        let der = Ed25519SigningKey::generate_pkcs8().unwrap();
+        let signing = Ed25519SigningKey::from_pkcs8(&der).unwrap();
+        let public = signing.to_public_key().unwrap();
+        let dnskey = DNSKEY::new(
+            true,
+            true,
+            false,
+            PublicKeyBuf::new(public.public_bytes().to_vec(), Algorithm::ED25519),
+        );
+        let metadata = json!({
+            "algorithm": "ED25519",
+            "public_key": data_encoding::BASE64.encode(public.public_bytes()),
+            "key_tag": dnskey.calculate_key_tag().unwrap(),
+        });
+        let pem = |der: &[u8]| {
+            format!(
+                "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+                data_encoding::BASE64.encode(der),
+            )
+        };
+        assert!(verify_signing_key(pem(der.secret_pkcs8_der()).as_bytes(), &metadata).is_ok());
+        let other = Ed25519SigningKey::generate_pkcs8().unwrap();
+        assert!(
+            verify_signing_key(pem(other.secret_pkcs8_der()).as_bytes(), &metadata)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
     }
 }
