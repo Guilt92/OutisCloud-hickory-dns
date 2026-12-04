@@ -637,6 +637,20 @@ async fn publication_retry_once(
     dns: &DnsManager,
     db: &Arc<Pool>,
 ) -> Result<bool, tokio_postgres::Error> {
+    publication_retry_with(db, |domain| async move {
+        publish_current(dns, db, Some(&domain)).await
+    })
+    .await
+}
+
+async fn publication_retry_with<F, Fut>(
+    db: &Arc<Pool>,
+    publish: F,
+) -> Result<bool, tokio_postgres::Error>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
     let due = db.query(
             "WITH due AS (SELECT zone_domain FROM publication_outbox WHERE status='pending' AND next_attempt <= now() ORDER BY next_attempt FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE publication_outbox o SET attempts=o.attempts+1,status=CASE WHEN o.attempts >= 9 THEN 'failed' ELSE 'pending' END,next_attempt=now()+LEAST(300, power(2, LEAST(o.attempts,8))::int)*interval '1 second',updated_at=now() FROM due WHERE o.zone_domain=due.zone_domain RETURNING o.zone_domain,o.attempts,o.xmin::text",
             &[],
@@ -649,7 +663,7 @@ async fn publication_retry_once(
     // A replacement job can be queued while files are being regenerated.
     // Only acknowledge the PostgreSQL row version this worker claimed.
     let claim: String = due.get(2);
-    match publish_current(dns, db, Some(&domain)).await {
+    match publish(domain.clone()).await {
         Ok(()) => {
             if let Err(error) = db
                 .execute(

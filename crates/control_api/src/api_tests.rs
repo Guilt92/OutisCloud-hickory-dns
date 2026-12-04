@@ -125,6 +125,47 @@ async fn publication_outbox_persists_retries_and_serializes_concurrent_workers()
 }
 
 #[actix_web::test]
+async fn publication_retry_preserves_requeue_during_success_or_failure() {
+    let Some(env) = setup().await else { return };
+    let db = &env.state.db;
+    for result in [Ok(()), Err("old attempt failed".to_string())] {
+        let domain = "requeued.example";
+        db.execute(
+            "INSERT INTO publication_outbox(zone_domain, last_error) VALUES ($1, 'initial')
+             ON CONFLICT (zone_domain) DO UPDATE SET next_attempt = now(), last_error = 'initial'",
+            &[&domain],
+        )
+        .await
+        .unwrap();
+        assert!(
+            publication_retry_with(db, |claimed| async move {
+                assert_eq!(claimed, domain);
+                db.execute(
+                    "UPDATE publication_outbox SET attempts = 0, next_attempt = now(),
+                   last_error = 'replacement' WHERE zone_domain = $1",
+                    &[&domain],
+                )
+                .await
+                .unwrap();
+                result
+            })
+            .await
+            .unwrap()
+        );
+        let row = db
+            .query_one(
+                "SELECT attempts, last_error FROM publication_outbox WHERE zone_domain = $1",
+                &[&domain],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 0);
+        assert_eq!(row.get::<_, String>(1), "replacement");
+    }
+    env.cleanup().await;
+}
+
+#[actix_web::test]
 async fn serializable_transactions_retry_only_retryable_database_conflicts() {
     let Some(env) = setup().await else { return };
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
