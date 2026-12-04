@@ -76,9 +76,9 @@ export default function Zones(){
     return () => { cancelled = true }
   }, [])
 
-  const handleCreateClick = async (e) => {
+  const handleCreateSubmit = async (e) => {
     e.preventDefault()
-    e.stopPropagation()
+    if (creating) return
     if (!values.domain || values.domain.trim() === '') {
       notify?.error('Please enter a domain name')
       return
@@ -221,7 +221,7 @@ export default function Zones(){
       >
         <div className="p-5">
           {!editingZone ? (
-            <div className="flex flex-col lg:flex-row lg:items-end gap-4">
+            <form aria-label="Create DNS zone" onSubmit={handleCreateSubmit} className="flex flex-col lg:flex-row lg:items-end gap-4">
               <div className="flex-1 max-w-md">
                 <FormField label="Domain" error={errors.domain} htmlFor="create-zone-domain">
                   <input
@@ -273,16 +273,15 @@ export default function Zones(){
               ))}
               <div className="flex flex-wrap items-center gap-2 pb-0.5">
                 <button
-                  type="button"
+                  type="submit"
                   className="btn-primary whitespace-nowrap"
-                  onClick={handleCreateClick}
                   disabled={creating}
                 >
                   {creating ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
                   {creating ? 'Creating...' : 'Create Zone'}
                 </button>
               </div>
-            </div>
+            </form>
           ) : (
             <div className="flex flex-col lg:flex-row lg:items-end gap-4">
               <div className="flex-1 max-w-md">

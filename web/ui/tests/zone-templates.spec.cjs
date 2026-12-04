@@ -31,7 +31,7 @@ test('zone template form validates variables and submits a web template', async 
   await expect(page.getByLabel('IPv4 address')).toBeVisible()
   await page.getByLabel('IPv4 address').fill('192.0.2.10')
   await page.getByLabel('IPv6 address').fill('2001:db8::10')
-  await page.getByRole('button', { name: 'Create Zone' }).click()
+  await page.getByLabel('IPv4 address').press('Enter')
   await expect.poll(() => submitted).toMatchObject({
     domain: 'template.example.',
     template_id: 'web',
