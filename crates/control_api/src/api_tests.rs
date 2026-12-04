@@ -10372,6 +10372,23 @@ key_name = "secondary-a.example."
     assert_eq!(history[0]["peer"], "192.0.2.10:5353");
     assert_eq!(history[0]["key_name"], "secondary-a.example.");
     assert_eq!(history[0]["duration_ms"], 25);
+    let expired = std::time::SystemTime::now() - std::time::Duration::from_secs(90);
+    std::fs::write(
+        &transfer_file,
+        "managed-secondary.example. 60 IN SOA ns.managed-secondary.example. hostmaster.managed-secondary.example. 42 5 5 30 5\n",
+    )
+    .unwrap();
+    std::fs::File::open(&transfer_file)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(expired))
+        .unwrap();
+    let (status, body, raw) = call!(app, get, &format!("/api/v1/zones/{id}"), Some(&token), None);
+    assert_eq!(status, 200, "{raw}");
+    assert_eq!(body["data"]["secondary"]["serial"], 42);
+    assert_eq!(
+        body["data"]["secondary"]["snapshot_status"]["expired"],
+        true
+    );
 
     let (status, _, raw) = call!(
         app,

@@ -123,6 +123,7 @@ test('admin provisions a secondary and updates its primary endpoint', async ({ p
     if (path.endsWith(zone.id)) {
       return route.fulfill({ json: { data: { secondary: {
         masters: updated?.secondary_masters || created.secondary_masters, has_transfer: !!updated, serial: updated ? 42 : null,
+        snapshot_status: updated ? { expired: true, expires_at: '2023-11-14T22:13:20Z' } : null,
         replica_observations: updated ? [{
           replica: 'secondary-a', last_success_at: 1700000000, history: [
             { attempted_at: 1700000001, outcome: 'failed', duration_ms: 41, peer: '192.0.2.10:53', error: 'Transfer denied' },
@@ -147,6 +148,7 @@ test('admin provisions a secondary and updates its primary endpoint', async ({ p
   await page.getByLabel('Primary endpoints').fill('192.0.2.20:53')
   await page.getByRole('button', { name: 'Save endpoints' }).click()
   await expect.poll(() => updated).toEqual({ secondary_masters: ['192.0.2.20:53'] })
+  await expect(page.getByText('Transfer snapshot expired', { exact: false })).toBeVisible()
   await expect(page.getByText('Transfer denied')).toBeVisible()
   await page.getByLabel('Filter transfer history').fill('192.0.2.20')
   await expect(page.getByText('Transfer denied')).toHaveCount(0)

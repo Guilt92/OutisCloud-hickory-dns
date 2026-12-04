@@ -6738,18 +6738,16 @@ async fn get_zone(
                 let file = zone_file_generator::secondary_zone_path(
                     std::path::Path::new(data.dns_manager.zone_dir()), &zone_id);
                 let snapshot = zone_file_generator::secondary_transfer_snapshot(&file).await;
-                let replica_observations = if access.role == "admin" {
-                    zone_file_generator::secondary_replica_observations(&file).await
-                } else {
-                    Vec::new()
-                };
+                let replica_observations = zone_file_generator::secondary_replica_observations(&file).await;
+                let snapshot_status = snapshot.as_ref().map(|value| value.status(&replica_observations));
                 Some(serde_json::json!({
                     "masters": (access.role == "admin").then_some(peers),
                     "has_transfer": snapshot.is_some(),
                     "tsig_key_name": if access.role == "admin" { tsig_key } else { None },
-                    "serial": snapshot.map(|(serial, _)| serial),
-                    "last_installed_at": snapshot.map(|(_, received_at)| received_at),
-                    "replica_observations": replica_observations,
+                    "serial": snapshot.as_ref().map(|value| value.serial),
+                    "last_installed_at": snapshot.map(|value| value.installed_at),
+                    "snapshot_status": snapshot_status,
+                    "replica_observations": if access.role == "admin" { replica_observations } else { Vec::new() },
                 }))
             } else {
                 None

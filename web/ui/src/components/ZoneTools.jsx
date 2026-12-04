@@ -257,6 +257,11 @@ function SecondaryTab({ zone, onPromoted }) {
       {message && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
       {detail && <p className="text-sm">{detail.has_transfer ? 'A transferred zone file is present.' : 'Waiting for the first successful transfer.'}</p>}
       {detail?.last_installed_at && <p className="text-sm">SOA serial {detail.serial} · Installed {new Date(detail.last_installed_at).toLocaleString()}</p>}
+      {detail?.snapshot_status && (
+        <p className="text-sm">
+          {detail.snapshot_status.expired ? 'Transfer snapshot expired' : 'Transfer snapshot expires'} {new Date(detail.snapshot_status.expires_at).toLocaleString()}
+        </p>
+      )}
       {detail?.replica_observations?.length > 0 && (
         <div className="space-y-2 text-sm">
           <label className="block">

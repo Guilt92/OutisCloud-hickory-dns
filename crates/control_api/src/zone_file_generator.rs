@@ -527,17 +527,60 @@ pub async fn secondary_replica_observations(path: &Path) -> Vec<SecondaryReplica
     observations
 }
 
-pub async fn secondary_transfer_snapshot(
-    path: &Path,
-) -> Option<(u32, chrono::DateTime<chrono::Utc>)> {
+#[derive(serde::Serialize)]
+pub struct SecondaryTransferSnapshot {
+    pub serial: u32,
+    pub installed_at: chrono::DateTime<chrono::Utc>,
+    expire_after_seconds: u32,
+}
+
+impl SecondaryTransferSnapshot {
+    pub fn status(&self, replicas: &[SecondaryReplicaObservation]) -> serde_json::Value {
+        let now = chrono::Utc::now();
+        let latest_validation = replicas
+            .iter()
+            .flat_map(|replica| &replica.history)
+            .filter(|attempt| {
+                attempt.serial == Some(self.serial)
+                    && matches!(attempt.outcome.as_str(), "installed" | "unchanged")
+            })
+            .filter_map(|attempt| {
+                chrono::DateTime::from_timestamp(attempt.attempted_at.try_into().ok()?, 0)
+            })
+            .filter(|timestamp| *timestamp <= now)
+            .max()
+            .map_or(self.installed_at, |validated| {
+                validated.max(self.installed_at)
+            });
+        let expires_at =
+            latest_validation + chrono::Duration::seconds(self.expire_after_seconds.into());
+        serde_json::json!({
+            "last_validated_at": latest_validation,
+            "expires_at": expires_at,
+            "expired": expires_at <= now,
+        })
+    }
+}
+
+pub async fn secondary_transfer_snapshot(path: &Path) -> Option<SecondaryTransferSnapshot> {
     use tokio::io::AsyncReadExt;
     let file = tokio::fs::File::open(path).await.ok()?;
-    let received_at = file.metadata().await.ok()?.modified().ok()?;
+    let installed_at = file.metadata().await.ok()?.modified().ok()?.into();
     // The AXFR writer emits $ORIGIN and the opening SOA first.
     let mut prefix = Vec::new();
     file.take(4096).read_to_end(&mut prefix).await.ok()?;
-    let serial = soa_serial_in(&String::from_utf8_lossy(&prefix))?;
-    Some((serial, received_at.into()))
+    let text = String::from_utf8_lossy(&prefix);
+    let soa = text
+        .lines()
+        .find(|line| line.split_whitespace().nth(3) == Some("SOA"))?;
+    let mut fields = soa.split_whitespace().skip(6);
+    let serial = fields.next()?.parse().ok()?;
+    let expire_after_seconds = fields.nth(2)?.parse::<i32>().ok()?.max(1) as u32;
+    Some(SecondaryTransferSnapshot {
+        serial,
+        installed_at,
+        expire_after_seconds,
+    })
 }
 
 pub fn generate_full_with_transfer_policies(

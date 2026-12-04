@@ -543,28 +543,12 @@ impl DnsServer {
                 &handler,
             );
         }
-        let refresh_config_path = config_path.to_path_buf();
-        let refresh_zone_dir = zone_dir.clone();
-        let reload_after_secondary_transfer = reload_tx.clone();
+        let secondary_notifies = secondary_tasks.notifies.clone();
         tokio::spawn(async move {
             while let Some((zone, source)) = notify_refresh_rx.recv().await {
-                match refresh_secondary(
-                    zone,
-                    SecondaryRefresh::Notify(source),
-                    &refresh_config_path,
-                    &refresh_zone_dir,
-                )
-                .await
-                {
-                    Ok(true) => {
-                        // File notifications are best-effort on some mounted
-                        // filesystems. Explicitly reload the catalog after an
-                        // installed transfer so serving state converges even
-                        // when the watcher misses an atomic rename.
-                        let _ = reload_after_secondary_transfer.send(ReloadReason::Publication);
-                    }
-                    Ok(false) => {}
-                    Err(error) => error!(%error, "secondary zone refresh after NOTIFY failed"),
+                if let Some(sender) = secondary_notifies.lock().unwrap().get(&zone) {
+                    // NOTIFY is a hint. Coalesce bursts while a transfer runs.
+                    let _ = sender.try_send(source);
                 }
             }
         });
@@ -944,11 +928,18 @@ fn zone_fingerprint(path: &Path) -> Option<String> {
     Some(format!("{}:{}", metadata.len(), nanos))
 }
 
+type SecondaryNotifySenders = std::sync::Arc<
+    std::sync::Mutex<
+        HashMap<hickory_server::proto::rr::LowerName, tokio::sync::mpsc::Sender<SocketAddr>>,
+    >,
+>;
+
 type SecondaryTask = (PathBuf, Vec<NotifyPeerConfig>, tokio::task::JoinHandle<()>);
 
 #[derive(Default)]
 struct SecondaryTasks {
     tasks: HashMap<hickory_server::proto::rr::LowerName, SecondaryTask>,
+    notifies: SecondaryNotifySenders,
 }
 
 impl SecondaryTasks {
@@ -964,6 +955,8 @@ impl SecondaryTasks {
         reload_tx: &tokio::sync::mpsc::UnboundedSender<ReloadReason>,
         handler: &SwapHandler,
     ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        self.notifies.lock().unwrap().insert(zone.clone(), sender);
         let task = tokio::spawn(secondary_refresh_loop(
             zone.clone(),
             masters.clone(),
@@ -974,6 +967,7 @@ impl SecondaryTasks {
             zone_dir.to_owned(),
             reload_tx.clone(),
             handler.clone(),
+            receiver,
         ));
         if let Some((_, _, previous)) = self.tasks.insert(zone, (file, masters, task)) {
             previous.abort();
@@ -1093,15 +1087,18 @@ async fn reload_zones(
     }
     handler.swap(catalog);
     handler.set_zone_fingerprints(fingerprints);
+    let mut notifies = secondary_tasks.notifies.lock().unwrap();
     secondary_tasks.tasks.retain(|zone, (_, _, task)| {
         if secondary_after_reload.contains_key(zone) {
             true
         } else {
             task.abort();
+            notifies.remove(zone);
             handler.mark_zone_fresh(zone);
             false
         }
     });
+    drop(notifies);
     for (zone, (file, masters)) in secondary_after_reload {
         if secondary_tasks.tasks.get(&zone).is_some_and(
             |(previous_file, previous_masters, task)| {
@@ -1401,6 +1398,7 @@ async fn secondary_refresh_loop(
     zone_dir: PathBuf,
     reload_tx: tokio::sync::mpsc::UnboundedSender<ReloadReason>,
     handler: SwapHandler,
+    mut notifies: tokio::sync::mpsc::Receiver<SocketAddr>,
 ) {
     let modified_age = fs::metadata(&file)
         .and_then(|metadata| metadata.modified())
@@ -1426,13 +1424,29 @@ async fn secondary_refresh_loop(
     };
     loop {
         let until_expiry = expire.saturating_sub(last_success.elapsed());
-        tokio::time::sleep(if withdrawn {
+        let wake_after = if withdrawn {
             delay
         } else {
             delay.min(until_expiry)
-        })
-        .await;
+        };
+        let notify_source = tokio::select! {
+            source = notifies.recv() => match source {
+                Some(source) => Some(source),
+                None => return,
+            },
+            _ = tokio::time::sleep(wake_after) => None,
+        };
         let refresh_attempt = async {
+            if let Some(source) = notify_source {
+                return refresh_secondary(
+                    zone.clone(),
+                    SecondaryRefresh::Notify(source),
+                    &config_path,
+                    &zone_dir,
+                )
+                .await
+                .map_err(|error| vec![error]);
+            }
             let mut errors = Vec::new();
             for master in &masters {
                 match refresh_secondary(
