@@ -23,6 +23,7 @@ struct Attempt {
     peer: Option<String>,
     key_name: Option<String>,
     serial: Option<u32>,
+    snapshot_mac: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -72,6 +73,8 @@ pub(super) fn record(
     peer: std::net::SocketAddr,
     key_name: Option<String>,
     serial: Option<u32>,
+    observed_at: u64,
+    snapshot_mac: Option<String>,
     result: Result<bool, &str>,
 ) -> io::Result<()> {
     use io::Read;
@@ -122,7 +125,7 @@ pub(super) fn record(
         previous.as_ref().and_then(|value| value.last_success_at)
     };
     let attempt = Attempt {
-        attempted_at: now,
+        attempted_at: observed_at,
         duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         outcome: outcome(result).into(),
         error: result.err().map(|message| {
@@ -135,6 +138,7 @@ pub(super) fn record(
         peer: Some(peer.to_string()),
         key_name,
         serial,
+        snapshot_mac,
     };
     let mut history = previous.map_or_else(Vec::new, |value| {
         if value.history.is_empty() {
@@ -146,6 +150,7 @@ pub(super) fn record(
                 peer: None,
                 key_name: None,
                 serial: None,
+                snapshot_mac: None,
             }]
         } else {
             value.history
@@ -180,7 +185,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("secondary.zone");
         let peer = "192.0.2.10:5353".parse().unwrap();
-        record(&file, Instant::now(), peer, None, Some(42), Ok(true)).unwrap();
+        record(
+            &file,
+            Instant::now(),
+            peer,
+            None,
+            Some(42),
+            42,
+            None,
+            Ok(true),
+        )
+        .unwrap();
         let error = format!("denied\n{}", "x".repeat(300));
         for _ in 0..MAX_ATTEMPTS + 1 {
             record(
@@ -188,6 +203,8 @@ mod tests {
                 Instant::now(),
                 peer,
                 Some("peer.example.".into()),
+                None,
+                43,
                 None,
                 Err(&error),
             )

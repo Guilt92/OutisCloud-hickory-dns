@@ -476,6 +476,8 @@ struct SecondaryTransferAttempt {
     peer: Option<String>,
     key_name: Option<String>,
     serial: Option<u32>,
+    #[serde(skip_serializing)]
+    snapshot_mac: Option<String>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -560,6 +562,64 @@ impl SecondaryTransferSnapshot {
             "expired": expires_at <= now,
         })
     }
+}
+
+pub async fn verify_secondary_snapshot(
+    path: &Path,
+    snapshot: &str,
+    key_name: &str,
+    peers: &[String],
+    serial: u32,
+    expire: u64,
+) -> bool {
+    use hmac::{Hmac, Mac};
+    let Ok(keys) = crate::transfer_keys::mounted_keys(&[key_name.to_owned()]) else {
+        return false;
+    };
+    let Ok(key) = tokio::fs::read(&keys[0].1).await else {
+        return false;
+    };
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    secondary_replica_observations(path)
+        .await
+        .iter()
+        .any(|replica| {
+            replica.history.iter().any(|attempt| {
+                let Some(peer) = attempt.peer.as_ref() else {
+                    return false;
+                };
+                if attempt.key_name.as_deref() != Some(key_name)
+                    || attempt.serial != Some(serial)
+                    || !matches!(attempt.outcome.as_str(), "installed" | "unchanged")
+                    || !peers.contains(peer)
+                    || !now
+                        .as_secs()
+                        .checked_sub(attempt.attempted_at)
+                        .is_some_and(|age| age < expire)
+                {
+                    return false;
+                }
+                let Some(signature) = attempt
+                    .snapshot_mac
+                    .as_ref()
+                    .and_then(|value| hex::decode(value).ok())
+                else {
+                    return false;
+                };
+                let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&key)
+                    .expect("HMAC accepts keys of any length");
+                mac.update(b"outis-secondary-promotion-v1\0");
+                mac.update(key_name.as_bytes());
+                mac.update(b"\0");
+                mac.update(peer.as_bytes());
+                mac.update(b"\0");
+                mac.update(&attempt.attempted_at.to_be_bytes());
+                mac.update(snapshot.as_bytes());
+                mac.verify_slice(&signature).is_ok()
+            })
+        })
 }
 
 pub async fn secondary_transfer_snapshot(path: &Path) -> Option<SecondaryTransferSnapshot> {

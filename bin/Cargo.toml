@@ -88,6 +88,8 @@ tokio = { workspace = true, features = ["time", "rt", "signal"] }
 tokio-util = { workspace = true, optional = true }
 toml.workspace = true
 hex.workspace = true
+hmac = "0.12"
+sha2 = "0.10"
 hickory-proto.workspace = true
 hickory-net.workspace = true
 hickory-resolver.workspace = true

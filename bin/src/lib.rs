@@ -1325,9 +1325,14 @@ async fn refresh_secondary(
     for attempt in 0..3 {
         let started = Instant::now();
         let mut serial = None;
+        let mut snapshot_mac = None;
+        let observed_at = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs();
         let result = fetch_zone_axfr(&master, requested_zone.clone().into(), zone_dir)
             .await
-            .and_then(|records| {
+            .and_then(|(records, proof_key)| {
                 let changed = atomically_install_axfr_if_current(
                     &requested_zone,
                     &destination,
@@ -1340,6 +1345,24 @@ async fn refresh_secondary(
                         } else {
                             Err("active configuration changed during AXFR".into())
                         }
+                    },
+                    |snapshot| {
+                        #[cfg(feature = "__dnssec")]
+                        if let (Some(tsig), Some(key)) = (&master.tsig, &proof_key) {
+                            use hmac::{Hmac, Mac};
+                            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key)
+                                .expect("HMAC accepts keys of any length");
+                            mac.update(b"outis-secondary-promotion-v1\0");
+                            mac.update(tsig.name.as_bytes());
+                            mac.update(b"\0");
+                            mac.update(master.address.to_string().as_bytes());
+                            mac.update(b"\0");
+                            mac.update(&observed_at.to_be_bytes());
+                            mac.update(snapshot.as_bytes());
+                            snapshot_mac = Some(hex::encode(mac.finalize().into_bytes()));
+                        }
+                        #[cfg(not(feature = "__dnssec"))]
+                        let _ = (snapshot, &proof_key);
                     },
                 )?;
                 serial = records.first().and_then(|record| match record.data() {
@@ -1356,6 +1379,8 @@ async fn refresh_secondary(
             master.address,
             key_name.clone(),
             serial,
+            observed_at,
+            snapshot_mac,
             result.as_ref().copied().map_err(String::as_str),
         ) {
             tracing::debug!("secondary status write failed: {error}");
@@ -1520,7 +1545,7 @@ async fn fetch_zone_axfr(
     master: &NotifyPeerConfig,
     zone: Name,
     zone_dir: &Path,
-) -> Result<Vec<Record>, String> {
+) -> Result<(Vec<Record>, Option<Vec<u8>>), String> {
     const TIMEOUT: StdDuration = StdDuration::from_secs(10);
     let provider = TokioRuntimeProvider::new();
     let (connect, sender) = TcpClientStream::new(master.address, None, None, provider);
@@ -1530,8 +1555,11 @@ async fn fetch_zone_axfr(
         .map_err(|error| format!("TCP connect to {} failed: {error}", master.address))?;
 
     #[cfg(feature = "__dnssec")]
+    let (signer, proof_key) = notify_signer_and_key(master, zone_dir)?;
+    #[cfg(not(feature = "__dnssec"))]
+    let proof_key = None;
+    #[cfg(feature = "__dnssec")]
     let (mut client, background) = {
-        let signer = notify_signer(master, zone_dir)?;
         match signer {
             Some(signer) => Client::<TokioRuntimeProvider>::from_sender(
                 DnsMultiplexer::new(stream, sender).with_signer(signer),
@@ -1559,7 +1587,7 @@ async fn fetch_zone_axfr(
                 return Err(String::from("AXFR exceeds the 100000-record safety limit"));
             }
         }
-        Ok(records)
+        Ok((records, proof_key))
     }
     .await;
     background.abort();
@@ -1582,7 +1610,7 @@ fn atomically_install_axfr(
     destination: &Path,
     records: &[Record],
 ) -> Result<bool, String> {
-    atomically_install_axfr_if_current(zone, destination, records, || Ok(()))
+    atomically_install_axfr_if_current(zone, destination, records, || Ok(()), |_| {})
 }
 
 fn atomically_install_axfr_if_current(
@@ -1590,6 +1618,7 @@ fn atomically_install_axfr_if_current(
     destination: &Path,
     records: &[Record],
     check_configuration: impl FnOnce() -> Result<(), String>,
+    attest: impl FnOnce(&str),
 ) -> Result<bool, String> {
     if records.len() < 2 {
         return Err(String::from("AXFR did not contain SOA transfer boundaries"));
@@ -1661,14 +1690,14 @@ fn atomically_install_axfr_if_current(
         .map_err(|error| format!("acquire AXFR installation lock: {error}"))?;
     check_configuration()?;
     let old_records = match fs::read_to_string(destination) {
-        Ok(old) => ZoneParser::new(old, None, Some(zone.clone()))
+        Ok(old) => ZoneParser::new(old.clone(), None, Some(zone.clone()))
             .parse()
             .ok()
-            .map(|(_, records)| records),
+            .map(|(_, records)| (old, records)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("read installed AXFR file: {error}")),
     };
-    if let Some(old_records) = old_records {
+    if let Some((old_source, old_records)) = old_records {
         let old_soa = old_records.values().find_map(|rrset| {
             rrset
                 .records_without_rrsigs()
@@ -1690,6 +1719,7 @@ fn atomically_install_axfr_if_current(
                         "AXFR changed records without advancing SOA serial {serial}"
                     ));
                 }
+                attest(&old_source);
                 return Ok(false);
             }
             if delta >= (1 << 31) {
@@ -1722,7 +1752,10 @@ fn atomically_install_axfr_if_current(
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);
     }
-    result.map(|()| true)
+    result.map(|()| {
+        attest(&content);
+        true
+    })
 }
 
 #[cfg(feature = "__dnssec")]
@@ -1730,9 +1763,17 @@ fn notify_signer(
     peer: &NotifyPeerConfig,
     zone_dir: &Path,
 ) -> Result<Option<hickory_proto::rr::TSigner>, String> {
+    notify_signer_and_key(peer, zone_dir).map(|(signer, _)| signer)
+}
+
+#[cfg(feature = "__dnssec")]
+fn notify_signer_and_key(
+    peer: &NotifyPeerConfig,
+    zone_dir: &Path,
+) -> Result<(Option<hickory_proto::rr::TSigner>, Option<Vec<u8>>), String> {
     use std::str::FromStr;
     let Some(config) = peer.tsig.as_ref() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let path = zone_dir.join(&config.key_file);
     let key = std::fs::read(&path).map_err(|error| {
@@ -1743,8 +1784,8 @@ fn notify_signer(
     })?;
     let name = Name::from_str(&config.name)
         .map_err(|error| format!("invalid NOTIFY TSIG key name: {error}"))?;
-    hickory_proto::rr::TSigner::new(key, config.algorithm.clone(), name, config.fudge)
-        .map(Some)
+    hickory_proto::rr::TSigner::new(key.clone(), config.algorithm.clone(), name, config.fudge)
+        .map(|signer| (Some(signer), Some(key)))
         .map_err(|error| format!("invalid NOTIFY TSIG key configuration: {error}"))
 }
 
@@ -2282,9 +2323,13 @@ stores = {{ type = "file", zone_path = "example.zone" }}
         );
         assert_eq!(fs::read(&path).unwrap(), last_known_good);
         drop(lock);
-        let changed = atomically_install_axfr_if_current(&zone, &path, &newer, || {
-            Err("active configuration changed during AXFR".into())
-        });
+        let changed = atomically_install_axfr_if_current(
+            &zone,
+            &path,
+            &newer,
+            || Err("active configuration changed during AXFR".into()),
+            |_| {},
+        );
         assert!(changed.is_err());
         assert_eq!(fs::read(&path).unwrap(), last_known_good);
 

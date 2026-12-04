@@ -28,6 +28,16 @@ pub(crate) async fn promote(
     if !body.confirm_primary_fenced || !access.secondary || access.status != "active" {
         return conflict("promotion requires an active secondary and a fenced former primary");
     }
+    let policy = match data.db.query_opt(
+        "SELECT secondary_masters, secondary_tsig_name FROM zones WHERE id=$1::text::uuid AND zone_type='secondary'",
+        &[&id],
+    ).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return conflict("secondary changed before promotion"),
+        Err(_) => return HttpResponse::ServiceUnavailable().finish(),
+    };
+    let peers: Vec<String> = policy.get(0);
+    let key_name: Option<String> = policy.get(1);
     let file = zone_file_generator::secondary_zone_path(
         std::path::Path::new(data.dns_manager.zone_dir()),
         &id,
@@ -69,7 +79,20 @@ pub(crate) async fn promote(
         return conflict("secondary SOA serial does not match the confirmed serial");
     }
     let expire = soa_fields[5].parse::<u64>().unwrap_or_default();
-    if last_modified
+    if let Some(key_name) = &key_name {
+        if !zone_file_generator::verify_secondary_snapshot(
+            &file,
+            &snapshot,
+            key_name,
+            &peers,
+            body.expected_serial,
+            expire,
+        )
+        .await
+        {
+            return conflict("secondary snapshot lacks current TSIG transfer verification");
+        }
+    } else if last_modified
         .elapsed()
         .map_or(true, |age| age.as_secs() >= expire)
     {
@@ -137,12 +160,14 @@ pub(crate) async fn promote(
     let zone_id = &id;
     let (names, kinds, values, ttls, priorities, ids) =
         (&names, &kinds, &values, &ttls, &priorities, &ids);
+    let (peers, key_name) = (&peers, &key_name);
     let promoted = data.db.run_transaction(3, |client| async move {
         let changed = client.execute(
             "UPDATE zones SET zone_type='primary', secondary_masters='{}', secondary_tsig_name=NULL, updated_at=now()
              WHERE id=$1::text::uuid AND domain=$2 AND zone_type='secondary' AND status='active'
+             AND secondary_masters = $3 AND secondary_tsig_name IS NOT DISTINCT FROM $4
              AND NOT EXISTS (SELECT 1 FROM records WHERE zone_id=$1::text::uuid)",
-            &[zone_id, domain],
+            &[zone_id, domain, peers, key_name],
         ).await?;
         if changed != 1 {
             return Ok(false);
