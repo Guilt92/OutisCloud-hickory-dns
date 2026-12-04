@@ -223,11 +223,28 @@ fn validate_restored_active_key_paths(manifest: &Value, restored_dir: &Path) -> 
             bail!("restored active key path is not a regular file");
         }
         let bytes = fs::read(path)?;
-        let clear = hickory_key_store::decrypt_configured(&bytes)
-            .context("restored active key failed authenticated decryption")?;
-        verify_signing_key(&clear, key).with_context(|| {
-            format!("restored active key {} failed verification", name.display())
-        })?;
+        if let Some(reference) = hickory_key_store::SigningReference::parse(&bytes)? {
+            let algorithm = match reference.algorithm {
+                13 => Algorithm::ECDSAP256SHA256,
+                14 => Algorithm::ECDSAP384SHA384,
+                _ => bail!("unsupported DNSSEC reference algorithm"),
+            };
+            let mut challenge = [0u8; 32];
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut challenge)
+                .map_err(|_| anyhow::anyhow!("could not generate signing proof challenge"))?;
+            let signature = reference.sign(&challenge)?;
+            let public = PublicKeyBuf::new(reference.public_key, algorithm);
+            public
+                .verify(&challenge, &signature)
+                .context("restored provider signing proof failed")?;
+            verify_public_key(&public, algorithm, key)?;
+        } else {
+            let clear = hickory_key_store::decrypt_configured(&bytes)
+                .context("restored active key failed authenticated decryption")?;
+            verify_signing_key(&clear, key).with_context(|| {
+                format!("restored active key {} failed verification", name.display())
+            })?;
+        }
     }
     Ok(())
 }
@@ -244,6 +261,23 @@ fn verify_signing_key(bytes: &[u8], metadata: &Value) -> anyhow::Result<()> {
     let public = signing
         .to_public_key()
         .context("derive DNSSEC public key")?;
+    verify_public_key(&public, algorithm, metadata)
+}
+
+fn verify_public_key(
+    public: &PublicKeyBuf,
+    algorithm: Algorithm,
+    metadata: &Value,
+) -> anyhow::Result<()> {
+    let declared_algorithm = match algorithm {
+        Algorithm::ECDSAP256SHA256 => "ECDSAP256SHA256",
+        Algorithm::ECDSAP384SHA384 => "ECDSAP384SHA384",
+        Algorithm::ED25519 => "ED25519",
+        _ => bail!("unsupported DNSSEC public key algorithm"),
+    };
+    if metadata["algorithm"].as_str() != Some(declared_algorithm) {
+        bail!("public key algorithm does not match the database");
+    }
     let expected = metadata["public_key"]
         .as_str()
         .context("missing DNSSEC public key")?;

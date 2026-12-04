@@ -66,7 +66,7 @@ pub fn algorithm_name(a: Algorithm) -> &'static str {
 /// A freshly generated key: the private PEM (to be written once, then never
 /// shown again) and the public data stored in the database.
 pub struct NewKey {
-    pub pem: String,
+    material: Vec<u8>,
     pub key_tag: u16,
     pub algorithm: Algorithm,
     pub public_key: Vec<u8>,
@@ -129,10 +129,58 @@ pub fn generate_key(algorithm: Algorithm) -> Result<NewKey, String> {
         .calculate_key_tag()
         .map_err(|e| e.to_string())?;
     Ok(NewKey {
-        pem: pem_encode(der.secret_pkcs8_der()),
+        material: pem_encode(der.secret_pkcs8_der()).into_bytes(),
         key_tag,
         algorithm,
         public_key: public,
+    })
+}
+
+fn provision_key(domain: &str, algorithm: Algorithm) -> Result<NewKey, String> {
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    let Some(directory) = std::env::var_os("DNSSEC_SIGNING_REFERENCES_DIR") else {
+        return generate_key(algorithm);
+    };
+    let directory = PathBuf::from(directory);
+    let metadata = fs::symlink_metadata(&directory).map_err(|e| e.to_string())?;
+    if !directory.is_absolute() || !metadata.is_dir() || metadata.permissions().mode() & 0o022 != 0
+    {
+        return Err("DNSSEC signing references require a protected absolute directory".into());
+    }
+    let path = directory.join(format!(
+        "{}.{}.reference",
+        domain.trim_end_matches('.'),
+        u8::from(algorithm)
+    ));
+    if path.parent() != Some(directory.as_path()) {
+        return Err("invalid DNSSEC signing reference path".into());
+    }
+    let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > 1024 || metadata.permissions().mode() & 0o022 != 0 {
+        return Err("DNSSEC signing reference must be a protected regular file".into());
+    }
+    let material = fs::read(path).map_err(|e| e.to_string())?;
+    let reference = hickory_key_store::SigningReference::parse(&material)
+        .map_err(|e| e.to_string())?
+        .ok_or("provider signing reference required")?;
+    if reference.algorithm != u8::from(algorithm) {
+        return Err("DNSSEC signing reference algorithm mismatch".into());
+    }
+    let mut challenge = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut challenge)
+        .map_err(|_| "DNSSEC signing challenge generation failed")?;
+    let signature = reference.sign(&challenge).map_err(|e| e.to_string())?;
+    PublicKeyBuf::new(reference.public_key.clone(), algorithm)
+        .verify(&challenge, &signature)
+        .map_err(|_| "DNSSEC provider signing proof failed")?;
+    let key_tag = dnskey_for(algorithm, &reference.public_key)
+        .calculate_key_tag()
+        .map_err(|e| e.to_string())?;
+    Ok(NewKey {
+        material,
+        key_tag,
+        algorithm,
+        public_key: reference.public_key,
     })
 }
 
@@ -184,15 +232,19 @@ fn install_new_key_file(tmp: &std::path::Path, path: &std::path::Path) -> std::i
 }
 
 /// Write the private key atomically with restrictive permissions.
-pub fn write_key_file(path: &std::path::Path, pem: &str) -> std::io::Result<()> {
+fn write_key_file(path: &std::path::Path, material: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let stored = hickory_key_store::encrypt_configured(pem.as_bytes())
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let stored = if material.starts_with(hickory_key_store::SIGNING_REFERENCE_MAGIC) {
+        material.to_vec()
+    } else {
+        hickory_key_store::encrypt_configured(material)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+    };
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let tmp = path.with_file_name(tmp_name);
@@ -858,19 +910,30 @@ async fn add_key(
     algorithm: Algorithm,
     status: &str,
 ) -> Result<NewKey, HttpResponse> {
-    let key = generate_key(algorithm)
-        .map_err(|e| HttpResponse::InternalServerError().json(serde_json::json!({"error": e})))?;
+    let provision_domain = domain.to_owned();
+    let key = match tokio::task::spawn_blocking(move || provision_key(&provision_domain, algorithm))
+        .await
+    {
+        Ok(Ok(key)) => key,
+        error => {
+            if let Ok(Err(detail)) = error {
+                warn!("DNSSEC key provisioning failed for {}: {}", zone_id, detail);
+            }
+            return Err(HttpResponse::ServiceUnavailable()
+                .json(serde_json::json!({"error":"dnssec_key_provisioning_failed"})));
+        }
+    };
     let file = key_file_name(domain, key.key_tag);
     let path = key_dir(data.dns_manager.zone_dir()).join(&file);
     // a (tiny) tag collision with an existing key of this zone would make two keys indistinguishable
-    let clash = data.db.query_one("SELECT count(*) FROM dnssec_keys WHERE CAST(zone_id AS varchar) = $1 AND key_tag = $2 AND status <> 'retired'", &[&zone_id, &(key.key_tag as i32)]).await
+    let clash = data.db.query_one("SELECT count(*) FROM dnssec_keys WHERE CAST(zone_id AS varchar) = $1 AND key_tag = $2 AND (status <> 'retired' OR $3)", &[&zone_id, &(key.key_tag as i32), &key.material.starts_with(hickory_key_store::SIGNING_REFERENCE_MAGIC)]).await
         .map(|r| r.get::<_, i64>(0)).unwrap_or(0);
     if clash > 0 || path.exists() {
         return Err(
             HttpResponse::Conflict().json(serde_json::json!({"error": "key tag collision, retry"}))
         );
     }
-    write_key_file(&path, &key.pem).map_err(|e| {
+    write_key_file(&path, &key.material).map_err(|e| {
         warn!("dnssec: cannot write key file {:?}: {}", path, e);
         HttpResponse::InternalServerError().json(serde_json::json!({"error": "cannot write the key file; check DNS directory permissions"}))
     })?;
@@ -995,6 +1058,10 @@ pub async fn enable_dnssec(
         Ok(a) => a,
         Err(r) => return r,
     };
+    if access.secondary {
+        return HttpResponse::Conflict()
+            .json(serde_json::json!({"error":"secondary_dnssec_managed_by_primary"}));
+    }
     let alg_s = match body.and_then(|b| b.algorithm.clone()) {
         Some(algorithm) => algorithm,
         None => data.db.query_opt(
@@ -1391,8 +1458,8 @@ mod unit_tests {
         ] {
             let k = generate_key(alg).unwrap();
             assert!(
-                k.pem.starts_with("-----BEGIN PRIVATE KEY-----\n")
-                    && k.pem.trim_end().ends_with("-----END PRIVATE KEY-----")
+                k.material.starts_with(b"-----BEGIN PRIVATE KEY-----\n")
+                    && k.material.ends_with(b"-----END PRIVATE KEY-----\n")
             );
             let ds = ds_records("Example.COM.", alg, &k.public_key).unwrap();
             assert_eq!(ds.len(), 2);

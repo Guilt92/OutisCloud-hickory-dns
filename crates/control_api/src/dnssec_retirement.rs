@@ -40,12 +40,10 @@ impl RetirementCandidate {
             ext::query_message(resolver, &self.domain, RecordType::DS),
             ext::query_message(resolver, &self.domain, RecordType::DNSKEY),
         )?;
-        let Some(parent) = authenticated_answers(&parent, cache_seconds) else {
-            return Ok(false);
-        };
-        let Some(child) = authenticated_answers(&child, cache_seconds) else {
-            return Ok(false);
-        };
+        let parent = authenticated_answers(&parent, cache_seconds)
+            .ok_or("parent DS is absent, unauthenticated, or has a TTL above the ceiling")?;
+        let child = authenticated_answers(&child, cache_seconds)
+            .ok_or("child DNSKEY is absent, unauthenticated, or has a TTL above the ceiling")?;
 
         // Require only supported DS records for the replacement. A stale,
         // unrelated or unknown DS makes the observation ineligible.
@@ -252,10 +250,17 @@ pub(super) async fn retire_due_keys(
                 continue;
             }
         };
-        let eligible = candidate
-            .observe(resolver, cache_seconds)
-            .await
-            .unwrap_or(false);
+        let eligible = match candidate.observe(resolver, cache_seconds).await {
+            Ok(eligible) => eligible,
+            Err(error) => {
+                log::debug!(
+                    "DNSSEC retirement observation for {} ineligible: {}",
+                    candidate.zone,
+                    error
+                );
+                false
+            }
+        };
         candidate
             .record_and_retire(data, eligible, resolver, cache_seconds)
             .await?;

@@ -145,10 +145,55 @@ pub fn key_from_file(path: &Path, algorithm: Algorithm) -> Result<Box<dyn Signin
     file.read_to_end(&mut buf)
         .map_err(|e| format!("could not read key from: {path:?}: {e}"))?;
 
+    if let Some(reference) = hickory_key_store::SigningReference::parse(&buf)
+        .map_err(|e| format!("invalid DNSSEC signing reference: {e}"))?
+    {
+        if reference.algorithm != u8::from(algorithm) {
+            return Err("DNSSEC provider reference algorithm does not match configuration".into());
+        }
+        return Ok(Box::new(ProviderSigningKey {
+            reference,
+            algorithm,
+        }));
+    }
+
     let buf = hickory_key_store::decrypt_configured(&buf)
         .map_err(|e| format!("could not decrypt DNSSEC key from {}: {e}", path.display()))?;
 
     signing_key_from_bytes(&buf, algorithm, path)
+}
+
+struct ProviderSigningKey {
+    reference: hickory_key_store::SigningReference,
+    algorithm: Algorithm,
+}
+
+impl SigningKey for ProviderSigningKey {
+    fn sign(
+        &self,
+        tbs: &hickory_proto::dnssec::TBS,
+    ) -> hickory_proto::dnssec::DnsSecResult<Vec<u8>> {
+        use hickory_proto::dnssec::PublicKey;
+        let signature = self
+            .reference
+            .sign(tbs.as_ref())
+            .map_err(|error| hickory_proto::dnssec::DnsSecError::Msg(error.to_string()))?;
+        self.to_public_key()?.verify(tbs.as_ref(), &signature)?;
+        Ok(signature)
+    }
+
+    fn to_public_key(
+        &self,
+    ) -> hickory_proto::dnssec::DnsSecResult<hickory_proto::dnssec::PublicKeyBuf> {
+        Ok(hickory_proto::dnssec::PublicKeyBuf::new(
+            self.reference.public_key.clone(),
+            self.algorithm,
+        ))
+    }
+
+    fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
 }
 
 fn signing_key_from_bytes(

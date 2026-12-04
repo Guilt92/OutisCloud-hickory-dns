@@ -759,6 +759,9 @@ pub(crate) async fn query_message(
         hickory_proto::rr::RecordType::DS | hickory_proto::rr::RecordType::DNSKEY
     ) {
         msg.set_authentic_data(true);
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.set_max_payload(1232).set_dnssec_ok(true);
+        msg.set_edns(edns);
     }
     msg.add_query(Query::query(
         Name::from_utf8(format!("{}.", name.trim_end_matches('.'))).map_err(|e| e.to_string())?,

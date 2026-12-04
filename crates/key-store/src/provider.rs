@@ -26,7 +26,7 @@ pub(crate) struct ManagedProvider(pub PathBuf);
 
 impl ManagedProvider {
     #[cfg(unix)]
-    fn exchange(&self, operation: u8, input: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
+    pub(crate) fn exchange(&self, operation: u8, input: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
         use std::{
             fs,
             io::{Read, Write},
@@ -76,7 +76,7 @@ impl ManagedProvider {
     }
 
     #[cfg(not(unix))]
-    fn exchange(&self, _operation: u8, _input: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
+    pub(crate) fn exchange(&self, _operation: u8, _input: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
         Err(KeyStoreError::Configuration(
             "DNSSEC broker requires Unix sockets".into(),
         ))

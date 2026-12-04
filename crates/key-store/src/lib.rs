@@ -944,3 +944,130 @@ mod tests {
         assert_eq!(fs::read(outside).unwrap(), b"must not be followed");
     }
 }
+
+/// Magic prefix for a public reference to a non-exporting signing key.
+pub const SIGNING_REFERENCE_MAGIC: &[u8] = b"OUTIS-DNSSEC-REFERENCE\0\x01";
+
+/// A provider key identifier, algorithm and pinned DNSKEY public bytes.
+pub struct SigningReference {
+    pub handle: String,
+    pub algorithm: u8,
+    pub public_key: Vec<u8>,
+}
+
+impl SigningReference {
+    /// Recognize a public signing reference without treating malformed references
+    /// as software keys or asking the wrapping provider to open them.
+    pub fn parse(bytes: &[u8]) -> Result<Option<Self>, KeyStoreError> {
+        let Some(payload) = bytes.strip_prefix(SIGNING_REFERENCE_MAGIC) else {
+            return Ok(None);
+        };
+        let mut fields = std::str::from_utf8(payload)
+            .map_err(|_| KeyStoreError::Crypto)?
+            .lines();
+        let algorithm = fields
+            .next()
+            .and_then(|value| value.parse::<u8>().ok())
+            .ok_or(KeyStoreError::Crypto)?;
+        let size = match algorithm {
+            13 => 64,
+            14 => 96,
+            _ => return Err(KeyStoreError::Crypto),
+        };
+        let handle = fields
+            .next()
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 512
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b":/-_.".contains(&byte))
+            })
+            .ok_or(KeyStoreError::Crypto)?
+            .to_owned();
+        let public_key = data_encoding::BASE64
+            .decode(fields.next().ok_or(KeyStoreError::Crypto)?.as_bytes())
+            .map_err(|_| KeyStoreError::Crypto)?;
+        if public_key.len() != size || fields.next().is_some() {
+            return Err(KeyStoreError::Crypto);
+        }
+        Ok(Some(Self {
+            handle,
+            algorithm,
+            public_key,
+        }))
+    }
+
+    /// Request a fixed-width DNSSEC ECDSA signature. Only a digest is sent.
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
+        let socket = env::var_os("DNSSEC_SIGNING_BROKER_SOCKET").ok_or_else(|| {
+            KeyStoreError::Configuration(
+                "DNSSEC_SIGNING_BROKER_SOCKET is required for provider signing".into(),
+            )
+        })?;
+        self.sign_at(message, socket.into())
+    }
+
+    fn sign_at(
+        &self,
+        message: &[u8],
+        socket: std::path::PathBuf,
+    ) -> Result<Vec<u8>, KeyStoreError> {
+        use ring::digest::{self, SHA256, SHA384};
+        let hash = match self.algorithm {
+            13 => &SHA256,
+            14 => &SHA384,
+            _ => return Err(KeyStoreError::Crypto),
+        };
+        let handle_len = u16::try_from(self.handle.len()).map_err(|_| KeyStoreError::Crypto)?;
+        let mut request = vec![self.algorithm];
+        request.extend_from_slice(&handle_len.to_be_bytes());
+        request.extend_from_slice(self.handle.as_bytes());
+        request.extend_from_slice(digest::digest(hash, message).as_ref());
+        let signature = ManagedProvider(socket).exchange(3, &request)?;
+        if signature.len() != self.public_key.len() {
+            return Err(KeyStoreError::Crypto);
+        }
+        Ok(signature)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn signing_reference_sends_only_a_digest_and_rejects_bad_signatures() {
+    use std::{
+        io::{Read, Write},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+    };
+    let mut encoded = SIGNING_REFERENCE_MAGIC.to_vec();
+    encoded.extend_from_slice(
+        format!("13\nhandle-1\n{}\n", data_encoding::BASE64.encode(&[1; 64])).as_bytes(),
+    );
+    let reference = SigningReference::parse(&encoded).unwrap().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("signer.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        let mut header = [0; 10];
+        client.read_exact(&mut header).unwrap();
+        assert_eq!(&header, b"ODKS\x01\x03\0\0\0\x2b");
+        let mut payload = [0; 43];
+        client.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload[..11], b"\x0d\0\x08handle-1");
+        assert_eq!(
+            &payload[11..],
+            ring::digest::digest(&ring::digest::SHA256, b"dnssec message").as_ref()
+        );
+        client.write_all(&[0, 0, 0, 0, 1, 0]).unwrap();
+    });
+    assert!(matches!(
+        reference.sign_at(b"dnssec message", path),
+        Err(KeyStoreError::Crypto)
+    ));
+    server.join().unwrap();
+    encoded.push(b'x');
+    assert!(SigningReference::parse(&encoded).is_err());
+}

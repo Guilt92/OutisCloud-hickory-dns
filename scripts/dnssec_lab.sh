@@ -17,10 +17,10 @@ if [ "$#" -eq 7 ] && [ "$DB" = "$7" ]; then
   echo "Recovery requires a separate empty database" >&2
   exit 2
 fi
-W=$(mktemp -d); chmod 700 "$W"; fail=0; SRV=""; APIP=""
-APIPORT=18090; DNSPORT=5400
+W=$(mktemp -d); chmod 700 "$W"; fail=0; SRV=""; APIP=""; VALIDATOR_PID=""
+APIPORT=18090; DNSPORT=5400; VALIDATOR_PORT=5402
 export NO_PROXY=127.0.0.1,::1
-cleanup() { [ -n "$SRV" ] && kill $SRV 2>/dev/null; [ -n "$APIP" ] && kill $APIP 2>/dev/null; rm -rf "$W"; }
+cleanup() { [ -n "$VALIDATOR_PID" ] && kill "$VALIDATOR_PID" 2>/dev/null; [ -n "$SRV" ] && kill $SRV 2>/dev/null; [ -n "$APIP" ] && kill $APIP 2>/dev/null; rm -rf "$W"; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -40,6 +40,9 @@ unset MFA_ENCRYPTION_KEY_FILE DNSSEC_KEY_ENCRYPTION_KEY_FILE
 export AGENT_SIGNING_SECRET=$(random_key) MFA_ENCRYPTION_KEY=$(random_key)
 export DNSSEC_KEY_ENCRYPTION_KEY=$(random_key) DNSSEC_REQUIRE_ENCRYPTED_KEYS=true
 export DNS_VERIFY_RESOLVER=127.0.0.1:$DNSPORT DNSSEC_PARENT_POLL=true
+if [ -n "${DNSSEC_LAB_VALIDATOR:-}" ]; then
+  export DNSSEC_RETIRE_RESOLVER=127.0.0.1:$VALIDATOR_PORT DNSSEC_RETIRE_CACHE_SECONDS=3600
+fi
 mkdir -p "$W/dns"
 "$API_BIN" >"$W/api.log" 2>&1 & APIP=$!
 for i in $(seq 1 240); do curl -sf http://127.0.0.1:$APIPORT/health >/dev/null 2>&1 && break; kill -0 "$APIP" 2>/dev/null || break; sleep 0.5; done
@@ -91,6 +94,30 @@ wait_dns() {
   return 1
 }
 wait_dns "$W/dns.log" || exit 1
+start_validator() {
+  cat > "$W/validator.conf" <<CONFIG
+options {
+  directory "$W";
+  listen-on port $VALIDATOR_PORT { 127.0.0.1; };
+  listen-on-v6 { none; };
+  recursion yes;
+  dnssec-validation yes;
+  allow-query { 127.0.0.1; };
+  allow-recursion { 127.0.0.1; };
+  pid-file "$W/validator.pid";
+  session-keyfile "$W/session.key";
+  managed-keys-directory "$W";
+};
+controls {};
+zone "parent.test" { type forward; forward only; forwarders { 127.0.0.1 port $DNSPORT; }; };
+trust-anchors { "parent.test" static-ds $PTAG $PALG $PDT "$PDIG"; };
+CONFIG
+  "$DNSSEC_LAB_VALIDATOR" -g -n 1 -c "$W/validator.conf" >"$W/validator.log" 2>&1 & VALIDATOR_PID=$!
+}
+validated() {
+  dig @127.0.0.1 -p "$VALIDATOR_PORT" +adflag +time=1 +tries=1 "$@" |
+    grep -Eq '^;; flags:.*[ ;]ad[ ;]'
+}
 D() { dig +time=2 +tries=1 +dnssec +noall +answer +authority +comments @127.0.0.1 -p $DNSPORT "$@"; }
 vok() { local d=$1; shift; local o; o=$(V "$@"); if echo "$o" | grep -q "fully_validated"; then echo "PASS $d"; else echo "FAIL $d"; echo "$o" | head -12 | sed "s/^/    | /"; fail=1; fi; }
 V() { delv +yaml +root=parent.test -a "$W/anchor.conf" @127.0.0.1 -p $DNSPORT "$@" 2>&1; }
@@ -139,7 +166,49 @@ dig +short +time=2 @127.0.0.1 -p $DNSPORT child.parent.test DNSKEY | wc -l | gre
 OLDID=$(api GET /api/v1/zones/$PZ/records | j '[r["id"] for r in (d if isinstance(d,list) else d["data"]) if r["name"]=="child" and r["record_type"]=="DS" and r["value"].startswith("'"$CTAG"' ")][0]')
 api DELETE /api/v1/zones/$PZ/records/$OLDID >/dev/null; sleep 4
 vok "with only the replacement DS published both signing keys remain usable" www.child.parent.test A
-api POST /api/v1/zones/$CZ/dnssec/rollover/complete "{\"retire_key_tag\":$CTAG}" >/dev/null; sleep 4
+if [ -n "${DNSSEC_LAB_VALIDATOR:-}" ]; then
+  start_validator
+  for i in $(seq 1 45); do
+    if validated child.parent.test DS && validated child.parent.test DNSKEY; then break; fi
+    if ! kill -0 "$VALIDATOR_PID" 2>/dev/null; then break; fi
+    sleep 0.5
+  done
+  if ! validated child.parent.test DS || ! validated child.parent.test DNSKEY; then
+    tail -25 "$W/validator.log" >&2
+    echo "FAIL independent recursive validator did not authenticate the isolated delegation" >&2
+    exit 1
+  fi
+  ok "BIND authenticated replacement DS and dual DNSKEY over the wire" 0
+  state_sql="SELECT COALESCE(eligible_since::text,'') FROM dnssec_retirement_observations WHERE zone_id='$CZ'"
+  psql -X -qw "$DATABASE_URL" -c "UPDATE dnssec_retirement_observations SET checked_at = now() - interval '6 minutes' WHERE zone_id='$CZ'" || exit 1
+  for i in $(seq 1 65); do
+    [ -n "$(psql -X -Atw "$DATABASE_URL" -c "$state_sql")" ] && break
+    # Poll immediately even if the worker attempted its first observation
+    # before the lab started the validator.
+    psql -X -qw "$DATABASE_URL" -c "UPDATE dnssec_retirement_observations SET checked_at=now()-interval '6 minutes' WHERE zone_id='$CZ' AND eligible_since IS NULL" || exit 1
+    sleep 1
+  done
+  if [ -z "$(psql -X -Atw "$DATABASE_URL" -c "$state_sql")" ]; then
+    tail -30 "$W/api.log" >&2
+    echo "FAIL worker did not record BIND-authenticated evidence" >&2
+    exit 1
+  fi
+  # The lab uses a real validating resolver. Only its persisted timer is
+  # advanced, to exercise the one-hour cache guard without wall-clock delay.
+  if ! dig +short +time=2 @127.0.0.1 -p "$DNSPORT" child.parent.test DNSKEY | wc -l | grep -q '^2$'; then
+    echo "FAIL worker retired a key before the cache window elapsed" >&2
+    exit 1
+  fi
+  psql -X -qw "$DATABASE_URL" -c "UPDATE dnssec_retirement_observations SET checked_at=now()-interval '6 minutes', eligible_since=now()-interval '2 hours' WHERE zone_id='$CZ'" || exit 1
+  for i in $(seq 1 50); do
+    if dig +short +time=1 @127.0.0.1 -p "$DNSPORT" child.parent.test DNSKEY | wc -l | grep -q '^1$'; then break; fi
+    sleep 1
+  done
+  psql -X -Atw "$DATABASE_URL" -c "SELECT action FROM audit_logs WHERE resource_id='$CZ' AND action='dnssec_rollover_auto_retire'" | grep -qx dnssec_rollover_auto_retire
+  ok "scheduled retirement passed the cache gate and recorded an audit event" $?
+else
+  api POST /api/v1/zones/$CZ/dnssec/rollover/complete "{\"retire_key_tag\":$CTAG}" >/dev/null; sleep 4
+fi
 dig +short +time=2 @127.0.0.1 -p $DNSPORT child.parent.test DNSKEY | wc -l | grep -q '^1$'; ok "old key retired: single DNSKEY remains" $?
 vok "after completing the rollover the replacement DS validates the chain" www.child.parent.test A
 api GET /api/v1/zones/$CZ/dnssec/ds-status | j 'd.get("published")' | grep -qx True

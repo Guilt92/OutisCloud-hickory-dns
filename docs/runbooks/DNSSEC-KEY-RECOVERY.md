@@ -118,14 +118,38 @@ Managed archives still require a broker authorized for the archived KMS key
 versions. Test denied permissions, provider outage, provider key rotation,
 recovery with archived versions, and fail-closed signer startup before rollout.
 
-Managed wrapping protects keys at rest. The signing process receives software
-key bytes. A non-exporting HSM integration needs an adapter implementing
-`hickory_proto::dnssec::SigningKey`, plus persistent provider key handles and
-provisioning, lookup, retirement and recovery operations for those handles.
-The provider must support the configured algorithms, public-key export, DNSSEC
-wire signature formats, signed RRset throughput, and key-version retention.
-Validate provider-generated DNSKEY/DS values and signatures independently.
-The Unix broker interface alone does not provide non-exporting HSM signing.
+## Non-exporting signing keys
+
+Managed wrapping and provider signing are separate. A DNSSEC signing reference
+contains an immutable key handle, a DNSSEC algorithm and the public DNSKEY
+bytes. Hickory's provider adapter sends only an RRset digest to the signing
+broker and receives a fixed-width DNSSEC signature. The control API verifies
+proof of possession before installing the reference. Recovery also requests a
+fresh signature and compares the public key and key tag with the restored
+database.
+
+For AWS, provision asymmetric `SIGN_VERIFY` keys with `ECC_NIST_P256` or
+`ECC_NIST_P384`. Give the export identity GetPublicKey and the broker identity
+Sign on the specific ARNs. Run the existing broker with `--sign-key-arn` for
+each trusted key and `--sign-uid` for the signer and provisioner identities.
+The signing adapter uses Python Boto3 and cryptography. Export the public
+reference with `--export-reference KEY_ARN`. Stage it as
+`DOMAIN.ALGORITHM_NUMBER.reference` in a protected absolute directory mounted
+to the API as `DNSSEC_SIGNING_REFERENCES_DIR`. Set
+`DNSSEC_SIGNING_BROKER_SOCKET` on API, signer, and recovery processes. When the
+reference directory is enabled, new API keys require a pre-provisioned
+reference. Existing software keys continue to load and can be rolled over.
+Stage a different provider key before each replacement, and retain access to
+the saved live handles through the recovery window. AWS uses the matching hash
+with its DIGEST API and the broker converts DER ECDSA output to DNSSEC format.
+[AWS KMS Sign](https://docs.aws.amazon.com/boto3/latest/reference/services/kms/client/sign.html)
+[AWS KMS GetPublicKey](https://docs.aws.amazon.com/boto3/latest/reference/services/kms/client/get_public_key.html)
+
+For another HSM, broker operation 3 takes an algorithm byte, a two-byte
+network-order handle length, the ASCII handle, and SHA-256 or SHA-384 digest.
+The response body must be the fixed-width unsigned, big-endian `r || s` pair.
+Provider operators must enforce handle authorization and support independent
+wire validation, recovery, rate limits and provider outage drills before use.
 
 ## Scheduled retirement and emergency rollover
 
