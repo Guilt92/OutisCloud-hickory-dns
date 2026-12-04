@@ -2345,8 +2345,8 @@ pub async fn export_audit(
                      AND ($5::text IS NULL OR strpos(lower(concat_ws(' ', action, resource_type, resource_id, details::text)), lower($5)) > 0)";
     let sql = format!(
         "SELECT CAST(id AS varchar), COALESCE(CAST(user_id AS varchar), ''), action, resource_type, \
-         COALESCE(resource_id, ''), COALESCE(details::text, ''), COALESCE(ip_address, ''), created_at::text \
-         FROM audit_logs WHERE {} ORDER BY created_at DESC, id DESC LIMIT $6 OFFSET $7",
+         COALESCE(resource_id, ''), COALESCE(details::text, ''), COALESCE(ip_address, ''), COALESCE(created_at::text, ''), COALESCE(created_at, '-infinity')::text \
+         FROM audit_logs WHERE {} AND ($7::text IS NULL OR (COALESCE(created_at, '-infinity'), id) < ($7::text::timestamptz, $8::text::uuid)) ORDER BY COALESCE(created_at, '-infinity') DESC, id DESC LIMIT $6",
         where_sql
     );
     let state = Some((
@@ -2357,7 +2357,7 @@ pub async fn export_audit(
         since,
         search,
         limit,
-        0i64,
+        None::<(String, String)>,
         false,
     ));
     let stream = futures_util::stream::unfold(state, move |state| {
@@ -2371,7 +2371,7 @@ pub async fn export_audit(
                 since,
                 search,
                 remaining,
-                offset,
+                cursor,
                 header_sent,
             )) = state
             else {
@@ -2390,7 +2390,7 @@ pub async fn export_audit(
                         since,
                         search,
                         remaining,
-                        offset,
+                        cursor,
                         true,
                     )),
                 ));
@@ -2409,7 +2409,8 @@ pub async fn export_audit(
                         &since,
                         &search,
                         &batch,
-                        &offset,
+                        &cursor.as_ref().map(|(time, _)| time.as_str()),
+                        &cursor.as_ref().map(|(_, id)| id.as_str()),
                     ],
                 )
                 .await
@@ -2429,6 +2430,8 @@ pub async fn export_audit(
                 return None;
             }
             let count = rows.len() as i64;
+            let tail = rows.last().unwrap();
+            let next_cursor = Some((tail.get::<_, String>(8), tail.get::<_, String>(0)));
             let mut csv = String::new();
             for row in rows {
                 let fields: Vec<String> = (0..8)
@@ -2447,7 +2450,7 @@ pub async fn export_audit(
                     since,
                     search,
                     remaining - count,
-                    offset + count,
+                    next_cursor,
                     true,
                 )),
             ))
