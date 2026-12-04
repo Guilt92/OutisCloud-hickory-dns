@@ -443,9 +443,9 @@ impl DnsServer {
                 let mut refreshed = false;
                 let mut errors = Vec::new();
                 for master in &masters {
-                    match refresh_secondary_from_notify(
+                    match refresh_secondary(
                         zone_name.clone().into(),
-                        master.address,
+                        SecondaryRefresh::ConfiguredPrimary(master.address),
                         &config_path,
                         &zone_dir,
                     )
@@ -554,9 +554,9 @@ impl DnsServer {
         let reload_after_secondary_transfer = reload_tx.clone();
         tokio::spawn(async move {
             while let Some((zone, source)) = notify_refresh_rx.recv().await {
-                match refresh_secondary_from_notify(
+                match refresh_secondary(
                     zone,
-                    source,
+                    SecondaryRefresh::Notify(source),
                     &refresh_config_path,
                     &refresh_zone_dir,
                 )
@@ -1122,9 +1122,30 @@ async fn retry_notify_delay(attempt: usize) {
 /// secondary/master relationship, then fetch a complete AXFR before replacing
 /// the served zone file. The existing file and catalog remain authoritative
 /// until the transfer validates and the atomic rename succeeds.
-async fn refresh_secondary_from_notify(
+#[derive(Clone, Copy)]
+enum SecondaryRefresh {
+    Notify(SocketAddr),
+    ConfiguredPrimary(SocketAddr),
+}
+
+impl SecondaryRefresh {
+    fn source(self) -> SocketAddr {
+        match self {
+            Self::Notify(source) | Self::ConfiguredPrimary(source) => source,
+        }
+    }
+
+    fn matches(self, primary: &NotifyPeerConfig) -> bool {
+        match self {
+            Self::Notify(source) => primary.address.ip() == source.ip(),
+            Self::ConfiguredPrimary(source) => primary.address == source,
+        }
+    }
+}
+
+async fn refresh_secondary(
     requested_zone: hickory_server::proto::rr::LowerName,
-    source: SocketAddr,
+    refresh: SecondaryRefresh,
     config_path: &Path,
     zone_dir: &Path,
 ) -> Result<bool, String> {
@@ -1142,15 +1163,16 @@ async fn refresh_secondary_from_notify(
     let ZoneTypeConfig::Secondary(server_config) = &zone.zone_type_config else {
         return Ok(false);
     };
+    let source = refresh.source();
     let master = zone
         .masters()
         .iter()
-        .find(|master| master.address.ip() == source.ip())
+        .find(|master| refresh.matches(master))
         .cloned()
         .ok_or_else(|| {
             format!(
-                "NOTIFY source {} is not a configured primary for {requested_zone}",
-                source.ip()
+                "Transfer source {} is not a configured primary for {requested_zone}",
+                source
             )
         })?;
     let file = server_config
@@ -1227,62 +1249,80 @@ async fn secondary_refresh_loop(
         .ok()
         .and_then(|modified| SystemTime::now().duration_since(modified).ok())
         .unwrap_or_default();
-    let mut last_success = Instant::now()
-        .checked_sub(modified_age)
-        .unwrap_or_else(Instant::now);
-    let mut withdrawn = false;
+    let mut last_success = Instant::now();
+    if !initial_refresh_succeeded {
+        last_success = last_success
+            .checked_sub(modified_age)
+            .unwrap_or(last_success);
+    }
+    let mut withdrawn = last_success.elapsed() >= expire;
+    if withdrawn {
+        handler.mark_zone_expired(zone.clone());
+    }
     let mut delay = if initial_refresh_succeeded {
         refresh
     } else {
         retry
     };
     loop {
-        tokio::time::sleep(delay).await;
-        let mut errors = Vec::new();
-        let mut refreshed = false;
-        for master in &masters {
-            match refresh_secondary_from_notify(
-                zone.clone(),
-                master.address,
-                &config_path,
-                &zone_dir,
-            )
-            .await
-            {
-                Ok(changed) => {
-                    refreshed = true;
-                    last_success = Instant::now();
-                    let was_withdrawn = withdrawn;
-                    if was_withdrawn {
-                        handler.mark_zone_fresh(&zone);
-                        withdrawn = false;
-                    }
-                    if changed || was_withdrawn {
-                        // The transfer may be valid but carry the current serial.
-                        // Only reload the serving catalog when the file changed.
-                        let _ = reload_tx.send(ReloadReason::Publication);
-                    }
-                    break;
-                }
-                Err(error) => errors.push(error),
-            }
-        }
-        if refreshed {
-            let origin: Name = zone.clone().into();
-            (refresh, retry, expire) = secondary_soa_timers(&origin, &file);
-            delay = refresh;
+        let until_expiry = expire.saturating_sub(last_success.elapsed());
+        tokio::time::sleep(if withdrawn {
+            delay
         } else {
-            warn!(
-                %zone,
-                errors = %errors.join("; "),
-                "scheduled secondary refresh failed; preserving last-known-good zone"
-            );
-            delay = retry;
-        }
-        if !refreshed && !withdrawn && last_success.elapsed() >= expire {
-            handler.mark_zone_expired(zone.clone());
-            withdrawn = true;
-            error!(%zone, ?expire, "secondary SOA expire timer elapsed; failing queries closed until refresh succeeds");
+            delay.min(until_expiry)
+        })
+        .await;
+        let refresh_attempt = async {
+            let mut errors = Vec::new();
+            for master in &masters {
+                match refresh_secondary(
+                    zone.clone(),
+                    SecondaryRefresh::ConfiguredPrimary(master.address),
+                    &config_path,
+                    &zone_dir,
+                )
+                .await
+                {
+                    Ok(changed) => return Ok(changed),
+                    Err(error) => errors.push(error),
+                }
+            }
+            Err(errors)
+        };
+        tokio::pin!(refresh_attempt);
+        let result = if withdrawn {
+            refresh_attempt.await
+        } else {
+            tokio::select! {
+                result = &mut refresh_attempt => result,
+                _ = tokio::time::sleep(expire.saturating_sub(last_success.elapsed())) => {
+                    handler.mark_zone_expired(zone.clone());
+                    withdrawn = true;
+                    error!(%zone, ?expire, "secondary SOA expire timer elapsed; failing queries closed until refresh succeeds");
+                    refresh_attempt.await
+                }
+            }
+        };
+        match result {
+            Ok(changed) => {
+                last_success = Instant::now();
+                let was_withdrawn = withdrawn;
+                if was_withdrawn {
+                    handler.mark_zone_fresh(&zone);
+                    withdrawn = false;
+                }
+                if changed || was_withdrawn {
+                    let _ = reload_tx.send(ReloadReason::Publication);
+                }
+                let origin: Name = zone.clone().into();
+                (refresh, retry, expire) = secondary_soa_timers(&origin, &file);
+                delay = refresh;
+            }
+            Err(errors) => {
+                warn!(%zone, errors = %errors.join("; "),
+                    "scheduled secondary refresh failed; preserving last-known-good zone");
+                delay = retry;
+            }
         }
     }
 }
@@ -1389,6 +1429,12 @@ fn atomically_install_axfr(
         ));
     }
 
+    // NOTIFY and the SOA timer can finish transfers concurrently. Keep the
+    // serial comparison and rename in the same critical section.
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _install = INSTALL
+        .lock()
+        .map_err(|_| "AXFR installation lock poisoned")?;
     let old_soa = fs::read_to_string(destination)
         .ok()
         .and_then(|old| ZoneParser::new(old, None, Some(zone.clone())).parse().ok())
@@ -1407,8 +1453,14 @@ fn atomically_install_axfr(
     if let Some(old) = old_soa {
         let serial = first_soa.serial();
         let delta = serial.wrapping_sub(old.serial());
-        if serial == old.serial() || delta >= (1 << 31) {
-            return Ok(false); // stale/replayed NOTIFY must never roll a secondary backwards
+        if serial == old.serial() {
+            return Ok(false);
+        }
+        if delta >= (1 << 31) {
+            return Err(format!(
+                "AXFR serial {serial} is older than or incomparable with installed serial {}",
+                old.serial(),
+            ));
         }
     }
 
@@ -1977,7 +2029,7 @@ stores = {{ type = "file", zone_path = "example.zone" }}
     }
 
     #[test]
-    fn unchanged_or_stale_axfr_is_successful_without_replacing_last_known_good_file() {
+    fn unchanged_axfr_succeeds_and_stale_or_incomparable_axfr_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let zone = Name::from_ascii("example.test.").unwrap();
         let path = dir.path().join("example.zone");
@@ -1988,7 +2040,23 @@ stores = {{ type = "file", zone_path = "example.zone" }}
         assert!(
             !atomically_install_axfr(&zone, &path, &transfer_records(2, "192.0.2.99")).unwrap()
         );
-        assert!(!atomically_install_axfr(&zone, &path, &transfer_records(1, "192.0.2.1")).unwrap());
+        assert!(atomically_install_axfr(&zone, &path, &transfer_records(1, "192.0.2.1")).is_err());
+        assert!(
+            atomically_install_axfr(&zone, &path, &transfer_records(2 + (1 << 31), "192.0.2.3"))
+                .is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), last_known_good);
+        let wrapping = dir.path().join("wrapping.zone");
+        assert!(
+            atomically_install_axfr(&zone, &wrapping, &transfer_records(u32::MAX, "192.0.2.1"))
+                .unwrap()
+        );
+        assert!(
+            atomically_install_axfr(&zone, &wrapping, &transfer_records(0, "192.0.2.2")).unwrap()
+        );
+        assert!(
+            atomically_install_axfr(&zone, &wrapping, &transfer_records(u32::MAX, "192.0.2.1"))
+                .is_err()
+        );
     }
 }

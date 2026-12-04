@@ -1035,6 +1035,12 @@ file = "primary.zone"
         .ports
         .get_v4(Protocol::Tcp)
         .expect("primary TCP listener");
+    let refusing_config = primary_config.replace("AllowAll", "Deny");
+    let refusing = TestServer::start_temporary(&refusing_config, &[("primary.zone", primary_zone)]);
+    let refusing_tcp = refusing
+        .ports
+        .get_v4(Protocol::Tcp)
+        .expect("refusing primary TCP listener");
     let secondary_zone = primary_zone
         .replace(" 1 1 1 30", " 0 1 1 30")
         .replace("192.0.2.11", "192.0.2.10");
@@ -1045,6 +1051,8 @@ listen_addrs_ipv4 = ["127.0.0.1"]
 zone = "timer-secondary.test"
 zone_type = "Secondary"
 file = "secondary.zone"
+[[zones.masters]]
+address = "127.0.0.1:{refusing_tcp}"
 [[zones.masters]]
 address = "127.0.0.1:{primary_tcp}"
 "#
