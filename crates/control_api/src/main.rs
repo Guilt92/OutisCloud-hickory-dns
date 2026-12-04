@@ -8371,6 +8371,11 @@ fn configure_routes(cfg: &mut web::ServiceConfig) {
             "/api/v1/zones/{id}/lifecycle",
             web::put().to(set_zone_lifecycle),
         )
+        .route("/api/v1/transfer-keys", web::get().to(transfer_keys::list))
+        .route(
+            "/api/v1/transfer-keys",
+            web::post().to(transfer_keys::create),
+        )
         .route(
             "/api/v1/zones/{id}/transfer-policy",
             web::put().to(set_zone_transfer_policy),

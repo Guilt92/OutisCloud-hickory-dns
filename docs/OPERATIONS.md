@@ -122,3 +122,18 @@ final dot, followed by `.key`. It contains exactly 32 raw random bytes for HMAC-
 Add the new key name alongside the old one in the primary transfer policy,
 move secondary clients to the new key, and verify a successful transfer
 before removing the old name. Keep the peer ACL enabled during rotation.
+
+Administrators can list mounted key identities with
+`GET /api/v1/transfer-keys`. To enable generation, set
+`TSIG_ALLOW_API_KEY_GENERATION=true` and
+`TSIG_KEY_API_MOUNT_READ_ONLY=false` for the transfer Compose override.
+The control API needs ownership of the key directory. Use mode 2750 so
+new files inherit the shared DNS secret group. The DNS container mount
+stays read-only.
+
+`POST /api/v1/transfer-keys` accepts a JSON object with a new `name`.
+The response carries the base64 HMAC-SHA256 secret once. Use HTTPS
+for this request and distribute the secret through your existing secret
+channel. Assign the new name and verify signed transfers before removing
+the old name from policy. Remove retired secret files from the mount
+after all serving nodes converge on the updated policy.

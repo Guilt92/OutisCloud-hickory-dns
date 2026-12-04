@@ -10513,6 +10513,40 @@ async fn mounted_tsig_policy_publishes_metadata_without_secret() {
     };
     let app = app!(env);
     let token = env.token(&env.admin, "admin");
+    if std::env::var("TSIG_ALLOW_API_KEY_GENERATION").as_deref() == Ok("true") {
+        use base64::Engine;
+        let name = format!("fixture-{}.example.", Uuid::new_v4());
+        let request = serde_json::json!({"name": name});
+        let (status, body, raw) = call!(
+            app,
+            post,
+            "/api/v1/transfer-keys",
+            Some(&token),
+            j(request.clone())
+        );
+        assert_eq!(status, 201, "{raw}");
+        let secret = body["secret"].as_str().unwrap();
+        let path =
+            std::path::Path::new(&directory).join(format!("{}.key", name.trim_end_matches('.')));
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(secret)
+                .unwrap(),
+            std::fs::read(&path).unwrap()
+        );
+        let (status, inventory, raw) = call!(app, get, "/api/v1/transfer-keys", Some(&token), None);
+        assert_eq!(status, 200, "{raw}");
+        assert!(
+            inventory["names"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(name))
+        );
+        assert!(!raw.contains(secret));
+        let (status, _, raw) = call!(app, post, "/api/v1/transfer-keys", Some(&token), j(request));
+        assert_eq!(status, 409, "{raw}");
+        std::fs::remove_file(path).unwrap();
+    }
     let id = make_zone(&env, &app, &token, "managed-tsig.example").await;
     let (status, body, raw) = call!(
         app,
