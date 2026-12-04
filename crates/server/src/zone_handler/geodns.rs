@@ -119,6 +119,19 @@ impl GeoZoneHandler {
 
 #[async_trait::async_trait]
 impl ZoneHandler for GeoZoneHandler {
+    async fn zone_transfer(
+        &self,
+        _request: &crate::server::Request,
+        _lookup_options: LookupOptions,
+        _now: u64,
+    ) -> Option<(
+        Result<crate::zone_handler::ZoneTransfer, crate::zone_handler::LookupError>,
+        Option<TSigResponseContext>,
+    )> {
+        // GeoDNS synthesizes query answers; the backing store owns AXFR and its authorization.
+        None
+    }
+
     fn zone_type(&self) -> ZoneType {
         ZoneType::Primary
     }

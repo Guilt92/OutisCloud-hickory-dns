@@ -96,3 +96,29 @@ a previous secret are still verified during the overlap window, then stop
 working when the variable is cleared. Refresh tokens are hashed in the database
 and are not affected by this setting; rotate them by revoking sessions if the
 signing secret may have leaked.
+
+### Alertmanager audit delivery
+
+Use the monitoring Compose override with the base Compose file to mount a
+dedicated bearer token into Alertmanager and the control API. Set
+`ALERTMANAGER_WEBHOOK_TOKEN_SOURCE` to an existing protected token file and
+`ALERTMANAGER_WEBHOOK_TOKEN_GID` to its numeric group. Grant that group read
+access with mode 0440 and restrict the parent directory. Use a randomly
+generated ASCII token at least 32 bytes long. The separate receiver records
+firing and resolved events in the administrative audit log and deduplicates
+delivery retries by fingerprint, start time, and state. Keep the receiver on
+the service network. [Alertmanager webhook configuration](https://prometheus.io/docs/alerting/0.29/configuration/#webhook_config)
+
+### TSIG-protected transfers
+
+Use `docker-compose.transfer-secrets.yml` with the base Compose file. Set
+`TSIG_KEY_SOURCE` to an existing absolute directory and `TSIG_KEY_GID` to
+the group that can read it. Use a distinct group from the secondary volume's
+GID 1000. Both containers mount the directory read-only
+at `/run/secrets/dns-tsig`. Use a directory mode of 0750 and key files with
+mode 0440. Each file is named after its lowercase DNS key name without the
+final dot and contains exactly 32 raw random bytes for HMAC-SHA256.
+
+Add the new key name alongside the old one in the primary transfer policy,
+move secondary clients to the new key, and verify a successful transfer
+before removing the old name. Keep the peer ACL enabled during rotation.

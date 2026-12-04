@@ -337,6 +337,7 @@ listen_addrs_ipv4 = ["127.0.0.1"]
 zone = "file.test"
 zone_type = "Primary"
 axfr_policy = "AllowSigned"
+geodns = { enabled = true, rules = [] }
 
 [zones.stores]
 type = "file"

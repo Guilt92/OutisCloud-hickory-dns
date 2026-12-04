@@ -8,8 +8,12 @@ route:
 receivers:
   - name: 'default'
     webhook_configs:
-      - url: 'http://control-api:8080/api/v1/audit/logs'
+      - url: 'http://control-api:8080/api/v1/monitoring/alerts'
         send_resolved: true
+        max_alerts: 50
+        http_config:
+          authorization:
+            credentials_file: /run/secrets/alertmanager-webhook-token
 
 inhibit_rules:
   - source_matchers: ['severity = critical']

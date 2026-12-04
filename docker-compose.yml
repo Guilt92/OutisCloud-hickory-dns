@@ -29,9 +29,10 @@ services:
     image: debian:bookworm-slim
     container_name: outiscloud-dns-dir-init
     user: "0:0"
-    command: ["sh", "-c", "chown -R 1000:1000 /etc/hickory"]
+    command: ["sh", "-c", "chown -R 1000:1000 /etc/hickory && chown 1000:1000 /var/lib/outis-secondary && chmod 2770 /var/lib/outis-secondary"]
     volumes:
       - ./deploy/dns:/etc/hickory
+      - secondary_zone_data:/var/lib/outis-secondary
     restart: "no"
     networks:
       - outiscloud-network
@@ -49,11 +50,13 @@ services:
       # comma-separated list of authoritative nameservers used when creating zones
       # PUBLIC_NAMESERVERS: "${PUBLIC_NAMESERVERS:-ns1.my-dns.com.,ns2.my-dns.com.}"
       HICKORY_DNS_DIR: "/etc/hickory"
+      HICKORY_SECONDARY_DIR: "/var/lib/outis-secondary"
       GEOIP_DB_PATH: "/etc/hickory/GeoLite2-Country.mmdb"
     ports:
       - "8080:8080"
     volumes:
       - ./deploy/dns:/etc/hickory:rw
+      - secondary_zone_data:/var/lib/outis-secondary
       - /etc/group:/etc/group:ro
       - /etc/passwd:/etc/passwd:ro
     user: "1000:1000"
@@ -111,6 +114,9 @@ services:
       - "${DOT_PORT:-853}:853/tcp"  # DoT
     volumes:
       - ./deploy/dns:/etc/hickory:ro
+      - secondary_zone_data:/var/lib/outis-secondary
+    group_add:
+      - "1000"
     depends_on:
       control-api:
         condition: service_healthy
@@ -175,6 +181,7 @@ services:
       - outiscloud-network
 
 volumes:
+  secondary_zone_data:
   db_data:
   prometheus_data:
   grafana_data:

@@ -10366,3 +10366,96 @@ async fn secondary_control_plane_publishes_endpoints_and_guards_record_edits() {
     );
     env.cleanup().await;
 }
+
+#[actix_web::test]
+async fn secondary_promotion_requires_fencing_and_the_confirmed_serial() {
+    let Some(env) = setup().await else { return };
+    let app = app!(env);
+    let token = env.token(&env.admin, "admin");
+    let (status, body, raw) = call!(
+        app,
+        post,
+        "/api/v1/zones",
+        Some(&token),
+        j(serde_json::json!({"domain":"promotion.example","secondary_masters":["192.0.2.10:53"]}))
+    );
+    assert_eq!(status, 201, "{raw}");
+    let id = body["id"].as_str().unwrap();
+    let mut snapshot = String::from(
+        "$ORIGIN promotion.example.\npromotion.example. 3600 IN SOA ns.promotion.example. hostmaster.promotion.example. 42 60 60 3600 60\nwww.promotion.example. 60 IN A 192.0.2.42\n",
+    );
+    for nameserver in allowed_nameservers(&env.state.db).await.unwrap() {
+        snapshot.push_str(&format!(
+            "promotion.example. 3600 IN NS {}.\n",
+            nameserver.trim_end_matches('.')
+        ));
+    }
+    std::fs::write(
+        env.dir
+            .path()
+            .join(zone_file_generator::secondary_zone_filename(id)),
+        snapshot,
+    )
+    .unwrap();
+    let path = format!("/api/v1/zones/{id}/secondary/promote");
+    for (serial, fenced) in [(42, false), (41, true)] {
+        let (status, _, raw) = call!(
+            app,
+            post,
+            &path,
+            Some(&token),
+            j(serde_json::json!({"expected_serial":serial,"confirm_primary_fenced":fenced}))
+        );
+        assert_eq!(status, 409, "{raw}");
+    }
+    let (status, body, raw) = call!(
+        app,
+        post,
+        &path,
+        Some(&token),
+        j(serde_json::json!({"expected_serial":42,"confirm_primary_fenced":true}))
+    );
+    assert_eq!(status, 202, "{raw}");
+    assert_eq!(body["publication_pending"], false);
+    let (status, _, raw) = call!(
+        app,
+        post,
+        &path,
+        Some(&token),
+        j(serde_json::json!({"expected_serial":42,"confirm_primary_fenced":true}))
+    );
+    assert_eq!(status, 409, "{raw}");
+    let content = std::fs::read_to_string(env.dir.path().join("zone.promotion.example")).unwrap();
+    assert!(content.contains("192.0.2.42"));
+    assert!(zone_file_generator::__soa_serial_for_tests(&content).unwrap() > 42);
+    env.cleanup().await;
+}
+
+#[actix_web::test]
+async fn mounted_tsig_policy_publishes_metadata_without_secret() {
+    let Some(env) = setup().await else { return };
+    let Some(directory) = std::env::var_os("TSIG_KEY_DIRECTORY") else {
+        env.cleanup().await;
+        return;
+    };
+    let app = app!(env);
+    let token = env.token(&env.admin, "admin");
+    let id = make_zone(&env, &app, &token, "managed-tsig.example").await;
+    let (status, body, raw) = call!(
+        app,
+        put,
+        &format!("/api/v1/zones/{id}/transfer-policy"),
+        Some(&token),
+        j(
+            serde_json::json!({"policy":"AllowSigned","allowed_peers":["127.0.0.1"],"tsig_key_names":["PEER.EXAMPLE"]})
+        )
+    );
+    assert_eq!(status, 200, "{raw}");
+    assert_eq!(body["tsig_key_names"][0], "peer.example.");
+    let config = std::fs::read_to_string(env.dir.path().join("named.toml")).unwrap();
+    assert!(config.contains("axfr_policy = \"AllowSigned\""));
+    assert!(config.contains("name = \"peer.example.\""));
+    let mounted = std::path::Path::new(&directory).join("peer.example.key");
+    assert!(config.contains(mounted.to_str().unwrap()));
+    env.cleanup().await;
+}

@@ -92,6 +92,7 @@ test('zone history diff renders revision setting changes', async ({ page }) => {
 test('admin provisions a secondary and updates its primary endpoint', async ({ page }) => {
   let created
   let updated
+  let promoted
   const zone = { id: 'ui-transfer-zone', domain: 'transfer.example', zone_type: 'secondary',
     status: 'active', access: 'admin', geodns_enabled: false, tags: [] }
   await page.addInitScript(() => {
@@ -107,6 +108,10 @@ test('admin provisions a secondary and updates its primary endpoint', async ({ p
   await page.route('**/api/v1/zones**', (route) => {
     const path = new URL(route.request().url()).pathname
     const method = route.request().method()
+    if (path.endsWith('/secondary/promote')) {
+      promoted = route.request().postDataJSON()
+      return route.fulfill({ status: 202, json: { zone_type: 'primary', publication_pending: false } })
+    }
     if (method === 'POST') {
       created = route.request().postDataJSON()
       return route.fulfill({ status: 201, json: { id: zone.id, secondary_pending_transfer: true } })
@@ -117,7 +122,7 @@ test('admin provisions a secondary and updates its primary endpoint', async ({ p
     }
     if (path.endsWith(zone.id)) {
       return route.fulfill({ json: { data: { secondary: {
-        masters: updated?.secondary_masters || created.secondary_masters, has_transfer: false,
+        masters: updated?.secondary_masters || created.secondary_masters, has_transfer: !!updated, serial: updated ? 42 : null,
       } } } })
     }
     if (path.endsWith('members') || path.endsWith('revisions')) return route.fulfill({ json: [] })
@@ -136,4 +141,10 @@ test('admin provisions a secondary and updates its primary endpoint', async ({ p
   await page.getByLabel('Primary endpoints').fill('192.0.2.20:53')
   await page.getByRole('button', { name: 'Save endpoints' }).click()
   await expect.poll(() => updated).toEqual({ secondary_masters: ['192.0.2.20:53'] })
+  const promote = page.getByRole('button', { name: 'Promote to primary', exact: true })
+  await expect(promote).toBeDisabled()
+  await page.getByLabel('The former primary is fenced and cannot accept zone writes').check()
+  await promote.click()
+  await page.getByRole('button', { name: 'Confirm promotion', exact: true }).click()
+  await expect.poll(() => promoted).toEqual({ expected_serial: 42, confirm_primary_fenced: true })
 })

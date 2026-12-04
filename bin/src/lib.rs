@@ -898,13 +898,17 @@ fn zone_config_fingerprint(zone: &ZoneConfig, zone_dir: &Path) -> Option<String>
         ZoneTypeConfig::Primary(config) | ZoneTypeConfig::Secondary(config) => config,
         ZoneTypeConfig::External { .. } => return None,
     };
-    let zone_file = config.stores.iter().find_map(|store| match store {
-        ServerStoreConfig::File(file) => Some(zone_dir.join(&file.zone_path)),
+    let file = config.stores.iter().find_map(|store| match store {
+        ServerStoreConfig::File(file) => Some(file),
         _ => None,
     })?;
     let mut hash = DefaultHasher::new();
     format!("{zone:?}").hash(&mut hash);
-    zone_fingerprint(&zone_file)?.hash(&mut hash);
+    zone_fingerprint(&zone_dir.join(&file.zone_path))?.hash(&mut hash);
+    #[cfg(feature = "__dnssec")]
+    for key in &file.tsig_keys {
+        zone_fingerprint(&zone_dir.join(&key.key_file))?.hash(&mut hash);
+    }
     #[cfg(feature = "__dnssec")]
     for key in &config.keys {
         zone_fingerprint(&key.key_path)?.hash(&mut hash);

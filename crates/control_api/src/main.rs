@@ -9,6 +9,7 @@ use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
+mod alert_receiver;
 mod automation;
 mod db_pool;
 mod dns_builder;
@@ -19,8 +20,10 @@ mod ext;
 mod health;
 mod lookup;
 mod metrics;
+mod secondary_promotion;
 mod shared;
 mod tenants;
+mod transfer_keys;
 mod zone_file_generator;
 mod zone_ops;
 use actix_cors::Cors;
@@ -1171,6 +1174,8 @@ async fn migrate_db(client: &Pool) -> Result<(), tokio_postgres::Error> {
     if let Err(e) = client
         .batch_execute(
             "ALTER TABLE zones ADD COLUMN IF NOT EXISTS secondary_masters TEXT[] NOT NULL DEFAULT '{}';
+         ALTER TABLE zones ADD COLUMN IF NOT EXISTS axfr_tsig_names TEXT[] NOT NULL DEFAULT '{}';
+         ALTER TABLE zones ADD COLUMN IF NOT EXISTS secondary_tsig_name TEXT;
         ALTER TABLE zones ADD COLUMN IF NOT EXISTS geodns_enabled BOOLEAN DEFAULT true;",
         )
         .await
@@ -4901,6 +4906,7 @@ struct CreateZoneReq {
     #[serde(default)]
     template_variables: HashMap<String, String>,
     secondary_masters: Option<Vec<String>>,
+    secondary_tsig_key_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -5255,6 +5261,21 @@ async fn list_zones(
     }
 }
 
+fn validate_secondary_tsig(input: Option<&str>) -> Result<Option<String>, HttpResponse> {
+    let Some(input) = input.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    transfer_keys::mounted_keys(&[input.to_owned()])
+        .ok()
+        .and_then(|mut keys| keys.pop())
+        .map(|(name, _)| Some(name))
+        .ok_or_else(|| {
+            HttpResponse::BadRequest().json(
+                serde_json::json!({"error":"secondary TSIG requires a configured signing key"}),
+            )
+        })
+}
+
 fn validate_secondary_masters(values: &[String]) -> Result<Vec<String>, HttpResponse> {
     let bad = || {
         HttpResponse::BadRequest().json(serde_json::json!({"error":"invalid_secondary_masters"}))
@@ -5317,6 +5338,14 @@ async fn create_zone(
         None => Vec::new(),
     };
     let secondary = !masters.is_empty();
+    if !secondary && body.secondary_tsig_key_name.is_some() {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error":"secondary TSIG requires primary endpoints"}));
+    }
+    let secondary_tsig = match validate_secondary_tsig(body.secondary_tsig_key_name.as_deref()) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     let zone_type = if secondary { "secondary" } else { "primary" };
     let template_records = match render_zone_template(
         body.template_id.as_deref(),
@@ -5468,8 +5497,8 @@ async fn create_zone(
         }
     }
     if let Err(e) = c.execute(
-        "INSERT INTO zones (id, domain, owner, geodns_enabled, status, verify_token, tenant_id, zone_type, secondary_masters) VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6, $7::text::uuid, $8, $9)",
-        &[&zone_id_str, &domain, &owner_uuid_str, &geodns_enabled, &zone_status, &verify_token, &zone_tenant, &zone_type, &masters]
+        "INSERT INTO zones (id, domain, owner, geodns_enabled, status, verify_token, tenant_id, zone_type, secondary_masters, secondary_tsig_name) VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6, $7::text::uuid, $8, $9, $10)",
+        &[&zone_id_str, &domain, &owner_uuid_str, &geodns_enabled, &zone_status, &verify_token, &zone_tenant, &zone_type, &masters, &secondary_tsig]
     ).await {
         rollback_transaction(c).await;
         // e.to_string() only shows the top-level "db error"; the actual
@@ -6694,18 +6723,18 @@ async fn get_zone(
             } else { None };
 
             let secondary = if access.secondary {
-                let peers = match data.db.query_one(
-                    "SELECT secondary_masters FROM zones WHERE id=$1::text::uuid",
+                let (peers, tsig_key) = match data.db.query_one(
+                    "SELECT secondary_masters, secondary_tsig_name FROM zones WHERE id=$1::text::uuid",
                     &[&zone_id],
                 ).await {
-                    Ok(row) => row.get::<_, Vec<String>>(0),
+                    Ok(row) => (row.get::<_, Vec<String>>(0), row.get::<_, Option<String>>(1)),
                     Err(error) => {
                         warn!("secondary details query failed: {}", full_error_string(&error));
                         return HttpResponse::InternalServerError().json(serde_json::json!({"error":"database error"}));
                     }
                 };
-                let file = std::path::Path::new(data.dns_manager.zone_dir())
-                    .join(zone_file_generator::secondary_zone_filename(&zone_id));
+                let file = zone_file_generator::secondary_zone_path(
+                    std::path::Path::new(data.dns_manager.zone_dir()), &zone_id);
                 let snapshot = zone_file_generator::secondary_transfer_snapshot(&file).await;
                 let replica_observations = if access.role == "admin" {
                     zone_file_generator::secondary_replica_observations(&file).await
@@ -6715,6 +6744,7 @@ async fn get_zone(
                 Some(serde_json::json!({
                     "masters": (access.role == "admin").then_some(peers),
                     "has_transfer": snapshot.is_some(),
+                    "tsig_key_name": if access.role == "admin" { tsig_key } else { None },
                     "serial": snapshot.map(|(serial, _)| serial),
                     "last_installed_at": snapshot.map(|(_, received_at)| received_at),
                     "replica_observations": replica_observations,
@@ -6742,6 +6772,7 @@ struct UpdateZoneReq {
     #[serde(default)]
     ecs_enabled: Option<bool>,
     secondary_masters: Option<Vec<String>>,
+    secondary_tsig_key_name: Option<String>,
 }
 
 async fn update_zone(
@@ -6767,7 +6798,10 @@ async fn update_zone(
         Err(resp) => return resp,
     };
 
-    if access.secondary || body.secondary_masters.is_some() {
+    if access.secondary
+        || body.secondary_masters.is_some()
+        || body.secondary_tsig_key_name.is_some()
+    {
         if tok.claims.role != "admin" {
             return HttpResponse::Forbidden()
                 .json(serde_json::json!({"error":"secondary_provisioning_requires_admin"}));
@@ -6786,14 +6820,21 @@ async fn update_zone(
             Ok(masters) => masters,
             Err(response) => return response,
         };
+        let update_tsig = body.secondary_tsig_key_name.is_some();
+        let secondary_tsig = match validate_secondary_tsig(body.secondary_tsig_key_name.as_deref())
+        {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let saved_tsig = &secondary_tsig;
         let domain = &access.domain;
         let id = &zone_id;
         let saved_masters = &masters;
         let saved = db.run_transaction(3, |client| async move {
             let count = client.execute(
-                "UPDATE zones SET secondary_masters=$2, updated_at=now()
+                "UPDATE zones SET secondary_masters=$2, secondary_tsig_name=CASE WHEN $3 THEN $4 ELSE secondary_tsig_name END, updated_at=now()
                  WHERE id=$1::text::uuid AND zone_type='secondary'",
-                &[id, saved_masters],
+                &[id, saved_masters, &update_tsig, saved_tsig],
             ).await?;
             if count > 0 {
                 client.execute(
@@ -7083,15 +7124,15 @@ async fn export_zone(
         Err(resp) => return resp,
     };
 
-    let zone_file_name = if access.secondary {
-        zone_file_generator::secondary_zone_filename(&zone_id)
+    let base = std::path::Path::new(data.dns_manager.zone_dir());
+    let zone_path = if access.secondary {
+        zone_file_generator::secondary_zone_path(base, &zone_id)
     } else {
-        format!(
+        base.join(format!(
             "zone.{}",
             access.domain.trim_end_matches('.').to_ascii_lowercase()
-        )
+        ))
     };
-    let zone_path = std::path::Path::new(&data.dns_manager.zone_dir()).join(&zone_file_name);
 
     match tokio::fs::read_to_string(&zone_path).await {
         Ok(content) => HttpResponse::Ok().content_type("text/plain").body(content),
@@ -8075,6 +8116,7 @@ struct TransferPolicyReq {
     policy: String,
     #[serde(default)]
     allowed_peers: Option<Vec<String>>,
+    tsig_key_names: Option<Vec<String>>,
 }
 
 async fn set_zone_transfer_policy(
@@ -8092,13 +8134,20 @@ async fn set_zone_transfer_policy(
         Ok(a) => a,
         Err(response) => return response,
     };
+    if body.tsig_key_names.is_some() && tok.claims.role != "admin" {
+        return HttpResponse::Forbidden()
+            .json(serde_json::json!({"error":"transfer_key_assignment_requires_admin"}));
+    }
     let policy = body.policy.trim().to_ascii_lowercase();
     let canonical = match policy.as_str() {
         "deny" => "Deny",
         "allowall" | "allow_all" | "allow-all" => "AllowAll",
-        _ => return HttpResponse::BadRequest().json(serde_json::json!({
-            "error": "policy must be Deny or AllowAll; signed transfers require TSIG key custody"
-        })),
+        "allowsigned" | "allow_signed" | "allow-signed" => "AllowSigned",
+        _ => {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "error": "policy must be Deny, AllowAll or AllowSigned"
+            }));
+        }
     };
     let allowed_peers = match body.allowed_peers.as_ref() {
         None => None,
@@ -8127,7 +8176,7 @@ async fn set_zone_transfer_policy(
     let previous = match data
         .db
         .query_opt(
-            "SELECT COALESCE(axfr_policy, 'Deny'), COALESCE(axfr_allowed_peers, '{}'::text[]) FROM zones WHERE CAST(id AS varchar) = $1",
+            "SELECT COALESCE(axfr_policy, 'Deny'), COALESCE(axfr_allowed_peers, '{}'::text[]), axfr_tsig_names FROM zones WHERE CAST(id AS varchar) = $1",
             &[&zone_id],
         )
         .await
@@ -8135,6 +8184,7 @@ async fn set_zone_transfer_policy(
         Ok(Some(row)) => (
             row.get::<_, String>(0),
             row.get::<_, Vec<String>>(1),
+            row.get::<_, Vec<String>>(2),
         ),
         Ok(None) => {
             return HttpResponse::NotFound().json(serde_json::json!({"error":"zone not found"}));
@@ -8145,23 +8195,53 @@ async fn set_zone_transfer_policy(
                 .json(serde_json::json!({"error":"database error"}));
         }
     };
-    if let Err(e) = data
-        .db
-        .execute(
-            "UPDATE zones SET axfr_policy = $1, axfr_allowed_peers = COALESCE($2, axfr_allowed_peers), updated_at = now() WHERE CAST(id AS varchar) = $3",
-            &[&canonical, &allowed_peers, &zone_id],
-        )
-        .await
+    if previous.0 == "AllowSigned" && canonical != "AllowSigned" && tok.claims.role != "admin" {
+        return HttpResponse::Forbidden()
+            .json(serde_json::json!({"error":"signed_transfer_policy_requires_admin"}));
+    }
+    let names = match &body.tsig_key_names {
+        Some(names) => match transfer_keys::canonical_names(names) {
+            Ok(names) => names,
+            Err(error) => {
+                return HttpResponse::BadRequest().json(serde_json::json!({"error":error}));
+            }
+        },
+        None => previous.2.clone(),
+    };
+    if canonical == "AllowSigned"
+        && (names.is_empty() || transfer_keys::mounted_keys(&names).is_err())
     {
-        warn!("set_zone_transfer_policy: {}", full_error_string(&e));
-        return HttpResponse::InternalServerError()
-            .json(serde_json::json!({"error": "database error"}));
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error":"signed transfers require configured TSIG keys"}));
+    }
+    let desired_peers = allowed_peers.as_ref().unwrap_or(&previous.1);
+    let updated = data.db.execute(
+        "UPDATE zones SET axfr_policy=$1, axfr_allowed_peers=$2, axfr_tsig_names=$4, updated_at=now()
+         WHERE id=$3::text::uuid AND axfr_policy=$5 AND axfr_allowed_peers=$6 AND axfr_tsig_names=$7",
+        &[&canonical, &desired_peers, &zone_id, &names, &previous.0, &previous.1, &previous.2],
+    ).await;
+    match updated {
+        Ok(1) => {}
+        Ok(_) => {
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({"error":"transfer_policy_changed"}));
+        }
+        Err(error) => {
+            warn!("set_zone_transfer_policy: {}", full_error_string(&error));
+            return HttpResponse::InternalServerError()
+                .json(serde_json::json!({"error":"database error"}));
+        }
     }
     if let Err(e) = publish(&data.dns_manager, &data.db, Some(&access.domain)).await {
         let rollback = data.db.execute(
-            "UPDATE zones SET axfr_policy = $1, axfr_allowed_peers = $2, updated_at = now() WHERE CAST(id AS varchar) = $3",
-            &[&previous.0, &previous.1, &zone_id],
+            "UPDATE zones SET axfr_policy=$1, axfr_allowed_peers=$2, axfr_tsig_names=$4, updated_at=now()
+             WHERE id=$3::text::uuid AND axfr_policy=$5 AND axfr_allowed_peers=$6 AND axfr_tsig_names=$7",
+            &[&previous.0, &previous.1, &zone_id, &previous.2, &canonical, &desired_peers, &names],
         ).await;
+        if matches!(rollback, Ok(0)) {
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({"error":"transfer_policy_changed"}));
+        }
         if let Err(rollback_error) = rollback {
             log::error!(
                 "transfer policy publication failed ({e}); policy rollback also failed: {}",
@@ -8184,7 +8264,7 @@ async fn set_zone_transfer_policy(
         serde_json::json!({"zone": access.domain, "policy": canonical, "allowed_peers": allowed_peers.as_ref().unwrap_or(&previous.1)}),
     )
     .await;
-    HttpResponse::Ok().json(serde_json::json!({"policy": canonical, "allowed_peers": allowed_peers.unwrap_or(previous.1)}))
+    HttpResponse::Ok().json(serde_json::json!({"policy": canonical, "allowed_peers": allowed_peers.unwrap_or(previous.1), "tsig_key_names": (tok.claims.role == "admin").then_some(names)}))
 }
 
 #[derive(OpenApi)]
@@ -8347,6 +8427,14 @@ fn configure_routes(cfg: &mut web::ServiceConfig) {
             web::get().to(ext::export_audit),
         )
         .route("/api/v1/audit/logs/{id}", web::get().to(ext::get_audit))
+        .route(
+            "/api/v1/monitoring/alerts",
+            web::post().to(alert_receiver::receive),
+        )
+        .route(
+            "/api/v1/zones/{id}/secondary/promote",
+            web::post().to(secondary_promotion::promote),
+        )
         .configure(ext::configure)
         .configure(tenants::configure)
         .configure(health::configure)

@@ -511,6 +511,17 @@
             "nullable": true,
             "type": "boolean"
           },
+          "secondary_masters": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "secondary_tsig_key_name": {
+            "nullable": true,
+            "type": "string"
+          },
           "template_id": {
             "nullable": true,
             "type": "string"
@@ -554,6 +565,22 @@
         },
         "required": [
           "domain"
+        ],
+        "type": "object"
+      },
+      "EmergencyRollover": {
+        "properties": {
+          "compromised_key_tag": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "incident_reference": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "compromised_key_tag",
+          "incident_reference"
         ],
         "type": "object"
       },
@@ -789,6 +816,23 @@
         ],
         "type": "object"
       },
+      "Promotion": {
+        "properties": {
+          "confirm_primary_fenced": {
+            "type": "boolean"
+          },
+          "expected_serial": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_serial",
+          "confirm_primary_fenced"
+        ],
+        "type": "object"
+      },
       "RecordMetadataReq": {
         "properties": {
           "comment": {
@@ -872,6 +916,19 @@
         "required": [
           "new_password"
         ],
+        "type": "object"
+      },
+      "RolloverReq": {
+        "properties": {
+          "algorithm": {
+            "nullable": true,
+            "type": "string"
+          },
+          "emergency": {
+            "$ref": "#/components/schemas/EmergencyRollover",
+            "nullable": true
+          }
+        },
         "type": "object"
       },
       "RrsetBatchReq": {
@@ -967,6 +1024,13 @@
           },
           "policy": {
             "type": "string"
+          },
+          "tsig_key_names": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
           }
         },
         "required": [
@@ -1114,6 +1178,17 @@
           "geodns_enabled": {
             "nullable": true,
             "type": "boolean"
+          },
+          "secondary_masters": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "secondary_tsig_key_name": {
+            "nullable": true,
+            "type": "string"
           },
           "zone_type": {
             "nullable": true,
@@ -7544,6 +7619,137 @@
         ]
       }
     },
+    "/api/v1/monitoring/alerts": {
+      "post": {
+        "operationId": "post_api_v1_monitoring_alerts",
+        "responses": {
+          "200": {
+            "description": "Request completed"
+          },
+          "201": {
+            "description": "Resource created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Insufficient permission"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Feature not implemented"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service unavailable"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "tags": [
+          "Monitoring"
+        ]
+      }
+    },
     "/api/v1/nameservers": {
       "get": {
         "operationId": "get_api_v1_nameservers",
@@ -13687,7 +13893,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/EnableReq"
+                "$ref": "#/components/schemas/RolloverReq"
               }
             }
           },
@@ -15894,6 +16100,157 @@
         "responses": {
           "200": {
             "description": "Request completed"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Insufficient permission"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Validation failed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Feature not implemented"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service unavailable"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "tags": [
+          "Zones"
+        ]
+      }
+    },
+    "/api/v1/zones/{id}/secondary/promote": {
+      "post": {
+        "operationId": "post_api_v1_zones_id_secondary_promote",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Promotion"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Request completed"
+          },
+          "201": {
+            "description": "Resource created"
           },
           "400": {
             "content": {

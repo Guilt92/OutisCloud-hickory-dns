@@ -427,9 +427,11 @@ struct TomlZone {
     zone: String,
     zone_type: String,
     masters: Vec<String>,
+    secondary_tsig: Option<(String, String)>,
     zone_path: String,
     axfr_policy: String,
     axfr_allowed_peers: Vec<String>,
+    axfr_tsig_keys: Vec<(String, String)>,
     geodns_enabled: bool,
     ecs: bool,
     geo_rules: Vec<TomlGeoRule>,
@@ -516,11 +518,14 @@ impl TomlConfigBuilder {
         zone: String,
         file: String,
         masters: Vec<String>,
+        tsig: Option<(String, String)>,
     ) -> Result<()> {
         self.add_zone(zone, file, false, Vec::new())?;
         if let Some(zone) = self.zones.last_mut() {
             zone.zone_type = "Secondary".into();
             zone.masters = masters;
+            zone.axfr_tsig_keys = tsig.iter().cloned().collect();
+            zone.secondary_tsig = tsig;
         }
         Ok(())
     }
@@ -572,9 +577,11 @@ impl TomlConfigBuilder {
             zone,
             zone_type: "Primary".to_string(),
             masters: Vec::new(),
+            secondary_tsig: None,
             zone_path,
             axfr_policy: "Deny".to_string(),
             axfr_allowed_peers: Vec::new(),
+            axfr_tsig_keys: Vec::new(),
             geodns_enabled,
             ecs: false,
             geo_rules: rules,
@@ -622,6 +629,12 @@ impl TomlConfigBuilder {
     /// Set exact source addresses allowed to request AXFR for the last zone.
     /// Invalid values are discarded so malformed persisted state never opens
     /// an unintended peer range.
+    pub fn set_last_zone_tsig_keys(&mut self, keys: Vec<(String, String)>) {
+        if let Some(zone) = self.zones.last_mut() {
+            zone.axfr_tsig_keys = keys;
+        }
+    }
+
     pub fn set_last_zone_transfer_peers(&mut self, peers: Vec<String>) {
         if let Some(zone) = self.zones.last_mut() {
             zone.axfr_allowed_peers = peers
@@ -737,6 +750,10 @@ impl TomlConfigBuilder {
             for master in &zone.masters {
                 result.push_str("[[zones.masters]]\n");
                 result.push_str(&format!("address = \"{}\"\n", toml_escape(master)));
+                if let Some((name, path)) = &zone.secondary_tsig {
+                    result.push_str(&format!("tsig = {{ name = \"{}\", key_file = \"{}\", algorithm = \"hmac-sha256\" }}\n",
+                        toml_escape(name), toml_escape(path)));
+                }
             }
             result.push_str("[[zones.stores]]\n");
             result.push_str("type = \"file\"\n");
@@ -753,6 +770,14 @@ impl TomlConfigBuilder {
                     result.push_str(&format!("\"{}\"", toml_escape(peer)));
                 }
                 result.push_str("]\n");
+            }
+            for (name, path) in &zone.axfr_tsig_keys {
+                result.push_str("[[zones.stores.tsig_keys]]\n");
+                result.push_str(&format!(
+                    "name = \"{}\"\nkey_file = \"{}\"\nalgorithm = \"hmac-sha256\"\n",
+                    toml_escape(name),
+                    toml_escape(path)
+                ));
             }
             result.push('\n');
         }

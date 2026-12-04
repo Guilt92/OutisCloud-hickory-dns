@@ -1,0 +1,3 @@
+ALTER TABLE zones ADD COLUMN IF NOT EXISTS axfr_tsig_names TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE zones ADD COLUMN IF NOT EXISTS secondary_tsig_name TEXT;
+ALTER TABLE zones ADD COLUMN IF NOT EXISTS secondary_tsig_name TEXT;

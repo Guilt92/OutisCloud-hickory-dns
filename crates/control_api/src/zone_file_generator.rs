@@ -447,6 +447,7 @@ pub fn generate_full(
         &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
+        &HashMap::new(),
         records_map,
         geo_rules_map,
         nameservers,
@@ -457,6 +458,13 @@ pub fn generate_full(
 /// control-plane state into the live Hickory server configuration.
 pub fn secondary_zone_filename(zone_id: &str) -> String {
     format!("zone.secondary.{zone_id}")
+}
+
+pub fn secondary_zone_path(base: &Path, zone_id: &str) -> std::path::PathBuf {
+    std::env::var_os("HICKORY_SECONDARY_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| base.to_owned())
+        .join(secondary_zone_filename(zone_id))
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -522,11 +530,12 @@ pub async fn secondary_transfer_snapshot(
 pub fn generate_full_with_transfer_policies(
     base_dir: &str,
     zones: Vec<(String, String, bool)>,
-    secondaries: Vec<(String, String, Vec<String>)>,
+    secondaries: Vec<(String, String, Vec<String>, Option<(String, String)>)>,
     ecs_zones: &HashSet<String>,
     dnssec_keys: &HashMap<String, Vec<(String, String)>>,
     transfer_policies: &HashMap<String, String>,
     transfer_peers: &HashMap<String, Vec<String>>,
+    transfer_keys: &HashMap<String, Vec<(String, String)>>,
     nsec3_params: &HashMap<String, (Vec<u8>, u16, bool)>,
     records_map: HashMap<String, Vec<RecordRow>>,
     geo_rules_map: HashMap<String, Vec<GeoRuleRow>>,
@@ -553,7 +562,7 @@ pub fn generate_full_with_transfer_policies(
     let mut toml_builder = TomlConfigBuilder::from_env();
     toml_builder.set_directory(base_dir);
 
-    for (id, domain, masters) in secondaries {
+    for (id, domain, masters, tsig) in secondaries {
         if masters.is_empty()
             || masters
                 .iter()
@@ -561,9 +570,19 @@ pub fn generate_full_with_transfer_policies(
         {
             anyhow::bail!("secondary zone {domain} has invalid primary endpoints");
         }
-        let file = secondary_zone_filename(&id);
-        expected_files.insert(file.clone());
-        toml_builder.add_secondary(domain, file, masters)?;
+        let path = secondary_zone_path(base_path, &id);
+        let file = if std::env::var_os("HICKORY_SECONDARY_DIR").is_some() {
+            anyhow::ensure!(path.is_absolute(), "HICKORY_SECONDARY_DIR must be absolute");
+            fs::create_dir_all(path.parent().expect("secondary file parent"))?;
+            path.to_str()
+                .context("secondary transfer path must be UTF-8")?
+                .to_owned()
+        } else {
+            let file = secondary_zone_filename(&id);
+            expected_files.insert(file.clone());
+            file
+        };
+        toml_builder.add_secondary(domain, file, masters, tsig)?;
     }
 
     for (zone_id, domain, geodns_enabled) in &zones {
@@ -687,6 +706,8 @@ pub fn generate_full_with_transfer_policies(
         );
         toml_builder
             .set_last_zone_transfer_peers(transfer_peers.get(zone_id).cloned().unwrap_or_default());
+        toml_builder
+            .set_last_zone_tsig_keys(transfer_keys.get(zone_id).cloned().unwrap_or_default());
     }
 
     // Build and write TOML configuration (only if it changed, so an
@@ -805,7 +826,7 @@ pub async fn generate_all(
     let base = base_dir.to_string();
 
     let zones_rows = db
-        .query("SELECT CAST(id AS varchar) AS id, domain, coalesce(geodns_enabled, true) AS geo, COALESCE(ecs_enabled, false) AS ecs, COALESCE(dnssec_enabled, false) AS signed, COALESCE(axfr_policy, 'Deny') AS axfr_policy, COALESCE(axfr_allowed_peers, '{}'::text[]) AS axfr_allowed_peers, COALESCE(dnssec_proof_type, 'nsec') AS proof_type, COALESCE(dnssec_nsec3_salt, '') AS nsec3_salt, COALESCE(dnssec_nsec3_iterations, 0) AS nsec3_iterations, COALESCE(dnssec_nsec3_opt_out, false) AS nsec3_opt_out, zone_type, secondary_masters FROM zones WHERE COALESCE(status, 'active') IN ('active', 'held') ORDER BY domain", &[])
+        .query("SELECT CAST(id AS varchar) AS id, domain, coalesce(geodns_enabled, true) AS geo, COALESCE(ecs_enabled, false) AS ecs, COALESCE(dnssec_enabled, false) AS signed, COALESCE(axfr_policy, 'Deny') AS axfr_policy, COALESCE(axfr_allowed_peers, '{}'::text[]) AS axfr_allowed_peers, axfr_tsig_names, COALESCE(dnssec_proof_type, 'nsec') AS proof_type, COALESCE(dnssec_nsec3_salt, '') AS nsec3_salt, COALESCE(dnssec_nsec3_iterations, 0) AS nsec3_iterations, COALESCE(dnssec_nsec3_opt_out, false) AS nsec3_opt_out, zone_type, secondary_masters, secondary_tsig_name FROM zones WHERE COALESCE(status, 'active') IN ('active', 'held') ORDER BY domain", &[])
         .await
         .context("failed to read zones")?;
 
@@ -814,6 +835,7 @@ pub async fn generate_all(
     let mut ecs_zones: HashSet<String> = HashSet::new();
     let mut signed_zones: HashSet<String> = HashSet::new();
     let mut transfer_policies: HashMap<String, String> = HashMap::new();
+    let mut transfer_keys = HashMap::new();
     let mut transfer_peers: HashMap<String, Vec<String>> = HashMap::new();
     let mut nsec3_params: HashMap<String, (Vec<u8>, u16, bool)> = HashMap::new();
     let mut records_map: HashMap<String, Vec<RecordRow>> = HashMap::new();
@@ -823,7 +845,11 @@ pub async fn generate_all(
         let zone_id: String = z.get("id");
         let domain: String = z.get("domain");
         if z.get::<_, &str>("zone_type") == "secondary" {
-            secondaries.push((zone_id, domain, z.get("secondary_masters")));
+            let tsig = match z.get::<_, Option<String>>("secondary_tsig_name") {
+                Some(name) => crate::transfer_keys::mounted_keys(&[name])?.pop(),
+                None => None,
+            };
+            secondaries.push((zone_id, domain, z.get("secondary_masters"), tsig));
             continue;
         }
         let enabled: bool = z.get("geo");
@@ -841,6 +867,11 @@ pub async fn generate_all(
             ecs_zones.insert(zone_id.clone());
         }
         transfer_policies.insert(zone_id.clone(), z.get("axfr_policy"));
+        if z.get::<_, &str>("axfr_policy") == "AllowSigned" {
+            let names: Vec<String> = z.get("axfr_tsig_names");
+            anyhow::ensure!(!names.is_empty(), "signed AXFR requires assigned keys");
+            transfer_keys.insert(zone_id.clone(), crate::transfer_keys::mounted_keys(&names)?);
+        }
         transfer_peers.insert(zone_id.clone(), z.get("axfr_allowed_peers"));
         if z.get::<_, String>("proof_type") == "nsec3" {
             let salt_hex: String = z.get("nsec3_salt");
@@ -935,6 +966,7 @@ pub async fn generate_all(
             &dnssec_keys,
             &transfer_policies,
             &transfer_peers,
+            &transfer_keys,
             &nsec3_params,
             records_map,
             geo_rules_map,

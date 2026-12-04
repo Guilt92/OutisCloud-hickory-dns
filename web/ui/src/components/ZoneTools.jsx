@@ -142,7 +142,7 @@ export default function ZoneTools({ zone, onClose, onChanged }) {
         </div>
       )}
 
-      {tab === 'secondary' && <SecondaryTab zone={zone} />}
+      {tab === 'secondary' && <SecondaryTab zone={zone} onPromoted={() => { onChanged?.(); onClose() }} />}
       {tab === 'dnssec' && <DnssecTab zone={zone} canManage={owner} onChanged={onChanged} />}
 
       {tab === 'history' && (
@@ -195,9 +195,12 @@ export default function ZoneTools({ zone, onClose, onChanged }) {
   )
 }
 
-function SecondaryTab({ zone }) {
+function SecondaryTab({ zone, onPromoted }) {
+  const confirm = useConfirm()
+  const [fenced, setFenced] = React.useState(false)
   const [detail, setDetail] = React.useState(null)
   const [masters, setMasters] = React.useState('')
+  const [keyName, setKeyName] = React.useState('')
   const [message, setMessage] = React.useState(null)
   const [busy, setBusy] = React.useState(false)
   const editable = zone.access === 'admin'
@@ -208,6 +211,7 @@ function SecondaryTab({ zone }) {
       if (!next) throw new Error('Secondary details unavailable')
       setDetail(next)
       setMasters((next.masters || []).join('\n'))
+      setKeyName(next.tsig_key_name || '')
     } catch (error) {
       setMessage({ error: true, text: error.response?.data?.error || error.message })
     }
@@ -221,12 +225,31 @@ function SecondaryTab({ zone }) {
     try {
       const response = await api.put(`/api/v1/zones/${zone.id}`, {
         secondary_masters: masters.split(/[,\s]+/).filter(Boolean),
+        ...(keyName.trim() || detail.tsig_key_name ? { secondary_tsig_key_name: keyName.trim() } : {}),
       })
       setMessage({ text: response.data.publication_pending ? 'Endpoints saved. Publication is queued.' : 'Endpoints saved.' })
       await load()
     } catch (error) {
       setMessage({ error: true, text: error.response?.data?.error || error.message })
     } finally { setBusy(false) }
+  }
+  const promote = async () => {
+    if (!fenced || busy || detail?.serial == null) return
+    if (!(await confirm({
+      title: 'Promote secondary to primary?',
+      message: `The control plane will publish SOA serial ${detail.serial} as a new primary revision. Keep the former primary fenced.`,
+      confirmLabel: 'Confirm promotion',
+    }))) return
+    setBusy(true)
+    try {
+      await api.post(`/api/v1/zones/${zone.id}/secondary/promote`, {
+        expected_serial: detail.serial, confirm_primary_fenced: true,
+      })
+      onPromoted()
+    } catch (error) {
+      setMessage({ error: true, text: error.response?.data?.error || error.message })
+      setBusy(false)
+    }
   }
   return (
     <form className="space-y-3" onSubmit={save}>
@@ -248,6 +271,21 @@ function SecondaryTab({ zone }) {
           Primary endpoints
           <textarea className="input mt-1" rows={3} value={masters} required onChange={(event) => setMasters(event.target.value)} />
         </label>
+      )}
+      {editable && detail && (
+        <label className="block text-sm">
+          Mounted TSIG key name
+          <input className="input mt-1" value={keyName} onChange={(event) => setKeyName(event.target.value)} />
+        </label>
+      )}
+      {editable && detail?.serial != null && (
+        <div className="border-t border-line pt-3 space-y-2">
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={fenced} onChange={(event) => setFenced(event.target.checked)} />
+            The former primary is fenced and cannot accept zone writes
+          </label>
+          <button type="button" className="btn-ghost" disabled={!fenced || busy} onClick={promote}>Promote to primary</button>
+        </div>
       )}
       <div className="flex items-center gap-2">
         {editable && detail && <button className="btn-primary" type="submit" disabled={busy}>Save endpoints</button>}
