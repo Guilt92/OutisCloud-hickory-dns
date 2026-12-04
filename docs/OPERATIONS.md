@@ -117,7 +117,7 @@ the group that can read it. Use a distinct group from the secondary volume's
 GID 1000. Both containers mount the directory read-only
 at `/run/secrets/dns-tsig`. Use a directory mode of 0750 and key files with
 mode 0440. Each file is named after its lowercase DNS key name without the
-final dot and contains exactly 32 raw random bytes for HMAC-SHA256.
+final dot, followed by `.key`. It contains exactly 32 raw random bytes for HMAC-SHA256.
 
 Add the new key name alongside the old one in the primary transfer policy,
 move secondary clients to the new key, and verify a successful transfer

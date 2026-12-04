@@ -199,6 +199,7 @@ function SecondaryTab({ zone, onPromoted }) {
   const confirm = useConfirm()
   const [fenced, setFenced] = React.useState(false)
   const [detail, setDetail] = React.useState(null)
+  const [transferFilter, setTransferFilter] = React.useState('')
   const [masters, setMasters] = React.useState('')
   const [keyName, setKeyName] = React.useState('')
   const [message, setMessage] = React.useState(null)
@@ -257,14 +258,38 @@ function SecondaryTab({ zone, onPromoted }) {
       {detail && <p className="text-sm">{detail.has_transfer ? 'A transferred zone file is present.' : 'Waiting for the first successful transfer.'}</p>}
       {detail?.last_installed_at && <p className="text-sm">SOA serial {detail.serial} · Installed {new Date(detail.last_installed_at).toLocaleString()}</p>}
       {detail?.replica_observations?.length > 0 && (
-        <ul className="space-y-1 text-sm">
-          {detail.replica_observations.map((observation) => (
-            <li key={observation.replica}>
-              {observation.replica} · {observation.outcome} · {new Date(observation.attempted_at * 1000).toLocaleString()}
-              {observation.error && <p className="text-danger-600">{observation.error}</p>}
-            </li>
-          ))}
-        </ul>
+        <div className="space-y-2 text-sm">
+          <label className="block">
+            Filter transfer history
+            <input className="input mt-1" type="search" value={transferFilter} onChange={(event) => setTransferFilter(event.target.value)} />
+          </label>
+          <ul className="space-y-2">
+            {detail.replica_observations.map((observation) => {
+              const filter = transferFilter.trim().toLowerCase()
+              const history = observation.history?.length ? observation.history : [observation]
+              const attempts = history.filter((attempt) => [observation.replica, attempt.outcome, attempt.peer, attempt.key_name, attempt.error]
+                .some((value) => value?.toLowerCase().includes(filter)))
+              if (!attempts.length) return null
+              return (
+                <li key={observation.replica}>
+                  <strong>{observation.replica}</strong>
+                  {observation.last_success_at != null && <span> · Last successful transfer {new Date(observation.last_success_at * 1000).toLocaleString()}</span>}
+                  <ul className="space-y-1">
+                    {attempts.map((attempt, index) => (
+                      <li key={index}>
+                        {new Date(attempt.attempted_at * 1000).toLocaleString()} · {attempt.outcome} · {attempt.duration_ms} ms
+                        {attempt.peer && <span> · {attempt.peer}</span>}
+                        {attempt.key_name && <span> · {attempt.key_name}</span>}
+                        {attempt.serial != null && <span> · SOA serial {attempt.serial}</span>}
+                        {attempt.error && <p className="text-danger-600">{attempt.error}</p>}
+                      </li>
+                    ))}
+                  </ul>
+                </li>
+              )
+            })}
+          </ul>
+        </div>
       )}
       {editable && detail && (
         <label className="block text-sm">

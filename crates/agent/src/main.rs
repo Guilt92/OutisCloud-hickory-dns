@@ -107,6 +107,13 @@ fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// never sees a configuration that points at a missing zone file.
 pub fn apply(dir: &Path, b: &Bundle) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let installed = applied_version(dir);
+    if b.version < installed {
+        return Err(format!(
+            "bundle v{} is older than installed v{installed}",
+            b.version
+        ));
+    }
     let stage = dir.join(format!(".staging-{}", b.version));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage).map_err(|e| format!("cannot create staging dir: {e}"))?;
@@ -139,11 +146,10 @@ pub fn apply(dir: &Path, b: &Bundle) -> Result<(), String> {
                 let _ = fs::rename(e.path(), orphans.join(format!("{n}.v{}", b.version)));
             }
         }
-        write_synced(
-            &dir.join(".agent_version"),
-            b.version.to_string().as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
+        let marker = stage.join(".agent_version");
+        write_synced(&marker, b.version.to_string().as_bytes()).map_err(|e| e.to_string())?;
+        fs::rename(marker, dir.join(".agent_version"))
+            .map_err(|e| format!("installing bundle version: {e}"))?;
         Ok(())
     })();
     let _ = fs::remove_dir_all(&stage);
@@ -168,6 +174,8 @@ struct Hello<'a> {
 struct HeartbeatReply {
     #[serde(default)]
     desired_version: i64,
+    #[serde(default)]
+    applied_version: Option<i64>,
     #[serde(default)]
     sync_requested: bool,
 }
@@ -228,7 +236,11 @@ async fn sync_once(c: &Config, http: &reqwest::Client, force: bool) -> Result<()
     }
     let reply: HeartbeatReply = hb.json().await.unwrap_or_default();
     let have = applied_version(&c.dir);
-    if !force && !reply.sync_requested && reply.desired_version <= have {
+    if !force
+        && !reply.sync_requested
+        && reply.desired_version == have
+        && reply.applied_version.is_none_or(|applied| applied == have)
+    {
         return Ok(());
     }
     info!(
@@ -253,14 +265,20 @@ async fn sync_once(c: &Config, http: &reqwest::Client, force: bool) -> Result<()
         Ok(()) => serde_json::json!({"version": bundle.version, "ok": true}),
         Err(e) => serde_json::json!({"version": bundle.version, "ok": false, "error": e}),
     };
-    if let Err(e) = http
+    match http
         .post(format!("{}/api/v1/agents/{}/ack", c.api, c.id))
         .bearer_auth(&c.token)
         .json(&ack)
         .send()
         .await
     {
-        warn!("could not acknowledge v{}: {e}", bundle.version);
+        Ok(response) if response.status().is_success() => {}
+        Ok(response) => warn!(
+            "acknowledgment for v{} rejected: HTTP {}",
+            bundle.version,
+            response.status()
+        ),
+        Err(error) => warn!("could not acknowledge v{}: {error}", bundle.version),
     }
     outcome.map(|_| info!("applied bundle v{}", bundle.version))
 }
@@ -421,6 +439,10 @@ mod tests {
                 .contains("SOA")
         );
         assert_eq!(applied_version(d.path()), 5);
+        let rollback = apply(d.path(), &bundle("k", 4)).unwrap_err();
+        assert!(rollback.contains("older than installed v5"));
+        assert_eq!(applied_version(d.path()), 5);
+
         assert!(
             !d.path().join("zone.old.com").exists(),
             "zone no longer in the bundle is removed from service"

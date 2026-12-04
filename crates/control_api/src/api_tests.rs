@@ -2055,15 +2055,27 @@ async fn agent_lifecycle_register_heartbeat_bundle_ack_push_disable() {
         ),
         (serde_json::json!(true), b2["version"].clone())
     );
-    call!(
+    for version in [v1, b2["version"].as_i64().unwrap() + 1] {
+        let (status, _, raw) = call!(
+            app,
+            post,
+            &format!("/api/v1/agents/{id}/ack"),
+            Some(&tokn),
+            j(serde_json::json!({"version": version, "ok": true}))
+        );
+        assert_eq!(status, 409, "{raw}");
+    }
+    let (status, _, raw) = call!(
         app,
         post,
         &format!("/api/v1/agents/{id}/ack"),
         Some(&tokn),
-        j(serde_json::json!({"version": 99, "ok": false, "error": "disk full"}))
+        j(serde_json::json!({"version": b2["version"], "ok": false, "error": "disk full"}))
     );
+    assert_eq!(status, 200, "{raw}");
     let (_, list, _) = call!(app, get, "/api/v1/agents", Some(&t), None);
     assert_eq!(list[0]["last_error"], "disk full");
+    assert_eq!(list[0]["in_sync"], false);
     assert_eq!(
         list[0]["applied_version"], b2["version"],
         "a failed apply never advances the applied version"
@@ -10329,6 +10341,38 @@ async fn secondary_control_plane_publishes_endpoints_and_guards_record_edits() {
     assert_eq!(status, 200, "{raw}");
     assert_eq!(body["data"]["secondary"]["has_transfer"], false);
     assert_eq!(body["data"]["secondary"]["masters"][0], "192.0.2.10:5353");
+    let telemetry = env
+        .dir
+        .path()
+        .join(".secondary-status")
+        .join(transfer_file.file_name().unwrap());
+    std::fs::create_dir_all(&telemetry).unwrap();
+    std::fs::write(
+        telemetry.join("secondary-a.toml"),
+        r#"
+replica = "secondary-a"
+attempted_at = 1760000000
+duration_ms = 25
+outcome = "failed"
+error = "primary denied transfer"
+
+[[history]]
+attempted_at = 1760000000
+duration_ms = 25
+outcome = "failed"
+error = "primary denied transfer"
+peer = "192.0.2.10:5353"
+key_name = "secondary-a.example."
+"#,
+    )
+    .unwrap();
+    let (status, body, raw) = call!(app, get, &format!("/api/v1/zones/{id}"), Some(&token), None);
+    assert_eq!(status, 200, "{raw}");
+    let history = &body["data"]["secondary"]["replica_observations"][0]["history"];
+    assert_eq!(history[0]["peer"], "192.0.2.10:5353");
+    assert_eq!(history[0]["key_name"], "secondary-a.example.");
+    assert_eq!(history[0]["duration_ms"], 25);
+
     let (status, _, raw) = call!(
         app,
         post,

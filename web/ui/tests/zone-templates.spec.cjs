@@ -123,6 +123,12 @@ test('admin provisions a secondary and updates its primary endpoint', async ({ p
     if (path.endsWith(zone.id)) {
       return route.fulfill({ json: { data: { secondary: {
         masters: updated?.secondary_masters || created.secondary_masters, has_transfer: !!updated, serial: updated ? 42 : null,
+        replica_observations: updated ? [{
+          replica: 'secondary-a', last_success_at: 1700000000, history: [
+            { attempted_at: 1700000001, outcome: 'failed', duration_ms: 41, peer: '192.0.2.10:53', error: 'Transfer denied' },
+            { attempted_at: 1700000000, outcome: 'installed', duration_ms: 33, peer: '192.0.2.20:53' },
+          ],
+        }] : [],
       } } } })
     }
     if (path.endsWith('members') || path.endsWith('revisions')) return route.fulfill({ json: [] })
@@ -141,6 +147,10 @@ test('admin provisions a secondary and updates its primary endpoint', async ({ p
   await page.getByLabel('Primary endpoints').fill('192.0.2.20:53')
   await page.getByRole('button', { name: 'Save endpoints' }).click()
   await expect.poll(() => updated).toEqual({ secondary_masters: ['192.0.2.20:53'] })
+  await expect(page.getByText('Transfer denied')).toBeVisible()
+  await page.getByLabel('Filter transfer history').fill('192.0.2.20')
+  await expect(page.getByText('Transfer denied')).toHaveCount(0)
+  await expect(page.getByText('installed · 33 ms', { exact: false })).toBeVisible()
   const promote = page.getByRole('button', { name: 'Promote to primary', exact: true })
   await expect(promote).toBeDisabled()
   await page.getByLabel('The former primary is fenced and cannot accept zone writes').check()

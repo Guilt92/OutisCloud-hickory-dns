@@ -3873,7 +3873,7 @@ async fn agent_heartbeat_ok(data: &AppState, req: &HttpRequest, id_str: &str) ->
     match data.db.execute("UPDATE agents SET last_heartbeat = now(), last_seen_ip = $2 WHERE CAST(id AS varchar) = $1", &[&id_str, &seen]).await {
         Ok(_) => {
             let st = data.db.query_opt(
-                "SELECT (SELECT version FROM publish_state WHERE id = 1), a.sync_requested, a.applied_version FROM agents a WHERE CAST(a.id AS varchar) = $1", &[&id_str]).await;
+                "SELECT (SELECT version FROM publish_state WHERE id = 1), (a.sync_requested OR a.last_error IS NOT NULL), a.applied_version FROM agents a WHERE CAST(a.id AS varchar) = $1", &[&id_str]).await;
             match st {
                 Ok(Some(r)) => HttpResponse::Ok().json(serde_json::json!({
                     "agent_id": id_str, "desired_version": r.get::<_, i64>(0), "applied_version": r.get::<_, i64>(2), "sync_requested": r.get::<_, bool>(1)
@@ -4191,7 +4191,7 @@ async fn list_agents(
     let behind: i64 = match data
         .db
         .query_one(
-            "SELECT count(*) FROM agents WHERE COALESCE(enabled, true) AND applied_version < $1",
+            "SELECT count(*) FROM agents WHERE COALESCE(enabled, true) AND (applied_version <> $1 OR sync_requested OR last_error IS NOT NULL)",
             &[&desired],
         )
         .await
@@ -4219,13 +4219,15 @@ async fn list_agents(
                 let last_dt = chrono::Utc.timestamp_opt(epoch as i64, (epoch.fract() * 1e9) as u32).single().unwrap_or(chrono::Utc::now());
                 let age = chrono::Utc::now().signed_duration_since(last_dt).num_seconds();
                 let online = enabled && age < 120;
-                let in_sync = applied >= desired;
+                let error: Option<String> = r.try_get(7).unwrap_or(None);
+                let sync_requested: bool = r.try_get(8).unwrap_or(false);
+                let in_sync = applied == desired && !sync_requested && error.is_none();
                 serde_json::json!({
                     "id": id, "name": name, "addr": addr, "last_heartbeat": last_dt.to_rfc3339(), "online": online, "enabled": enabled,
                     "applied_version": applied, "desired_version": desired, "in_sync": in_sync,
                     "last_ack_at": ack_epoch.and_then(|e| chrono::Utc.timestamp_opt(e as i64, 0).single()).map(|d| d.to_rfc3339()),
-                    "last_error": r.try_get::<_, Option<String>>(7).unwrap_or(None),
-                    "sync_requested": r.try_get::<_, bool>(8).unwrap_or(false),
+                    "last_error": error,
+                    "sync_requested": sync_requested,
                     "last_seen_ip": r.try_get::<_, Option<String>>(9).unwrap_or(None),
                 })
             }).collect();

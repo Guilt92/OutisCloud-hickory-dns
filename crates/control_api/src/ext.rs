@@ -1607,10 +1607,9 @@ pub fn bundle_hash(files: &[(String, String)]) -> String {
 pub const ZONE_DIR_TOKEN: &str = "@ZONE_DIR@";
 
 /// Snapshot of what is published: `named.toml` (with the local directory
-/// replaced by a placeholder the agent substitutes) and every referenced zone
-/// file, read while holding the publish lock so it is internally consistent.
-pub async fn read_bundle_files(dns: &DnsManager) -> std::io::Result<Vec<(String, String)>> {
-    let _g = dns.lock().await;
+/// replaced by a placeholder the agent substitutes) and the published zone
+/// files. The caller holds the publication lock.
+async fn read_bundle_files(dns: &DnsManager) -> std::io::Result<Vec<(String, String)>> {
     let dir = std::path::PathBuf::from(dns.zone_dir());
     let toml = tokio::fs::read_to_string(dir.join("named.toml")).await?;
     let base = dir.to_string_lossy().trim_end_matches('/').to_string();
@@ -1679,19 +1678,20 @@ pub async fn current_bundle(
     dns: &DnsManager,
     db: &Pool,
 ) -> Result<(i64, String, Vec<(String, String)>), String> {
+    let _publication = dns.lock().await;
     let files = read_bundle_files(dns)
         .await
         .map_err(|e| format!("cannot read published files: {}", e))?;
     let hash = bundle_hash(&files);
-    let row = db.query_one(
+    let row = db.query_opt(
         "UPDATE publish_state SET version = version + 1, bundle_hash = $1, updated_at = now() WHERE bundle_hash IS DISTINCT FROM $1 RETURNING version",
-        &[&hash]).await;
+        &[&hash]).await.map_err(|error| error.to_string())?;
     let version: i64 = match row {
-        Ok(r) => r.get(0),
-        Err(_) => db
+        Some(row) => row.get(0),
+        None => db
             .query_one("SELECT version FROM publish_state WHERE id = 1", &[])
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|error| error.to_string())?
             .get(0),
     };
     Ok((version, hash, files))
@@ -1774,18 +1774,18 @@ pub async fn agent_bundle(
     if let Err(r) = agent_authenticated(&data, &agent_id, &req).await {
         return r;
     }
-    let allowed = match agent_authorized_domains(&data.db, &agent_id).await {
-        Ok(a) => a,
-        Err(e) => {
-            warn!("agent bundle authorization: {}", full_error_string(&e));
-            return HttpResponse::InternalServerError()
-                .json(serde_json::json!({"error": "bundle unavailable"}));
-        }
-    };
     let (version, _, files) = match current_bundle(&data.dns_manager, &data.db).await {
         Ok(v) => v,
         Err(e) => {
             warn!("bundle: {}", e);
+            return HttpResponse::InternalServerError()
+                .json(serde_json::json!({"error": "bundle unavailable"}));
+        }
+    };
+    let allowed = match agent_authorized_domains(&data.db, &agent_id).await {
+        Ok(a) => a,
+        Err(e) => {
+            warn!("agent bundle authorization: {}", full_error_string(&e));
             return HttpResponse::InternalServerError()
                 .json(serde_json::json!({"error": "bundle unavailable"}));
         }
@@ -1802,12 +1802,17 @@ pub async fn agent_bundle(
     let key_version: i16 = match data
         .db
         .query_opt(
-            "SELECT signing_key_version FROM agents WHERE CAST(id AS varchar) = $1",
+            "SELECT a.signing_key_version, p.version FROM agents a CROSS JOIN publish_state p
+             WHERE CAST(a.id AS varchar) = $1 AND COALESCE(a.enabled, true) AND p.id = 1",
             &[&agent_id],
         )
         .await
     {
-        Ok(Some(row)) => row.get(0),
+        Ok(Some(row)) if row.get::<_, i64>(1) == version => row.get(0),
+        Ok(Some(_)) => {
+            return HttpResponse::ServiceUnavailable()
+                .json(serde_json::json!({"error":"bundle publication changed during download"}));
+        }
         _ => {
             return HttpResponse::InternalServerError()
                 .json(serde_json::json!({"error":"bundle unavailable"}));
@@ -1858,15 +1863,24 @@ pub async fn agent_ack(
                 .collect(),
         )
     };
-    let res = if ok {
-        data.db.execute(
-            "UPDATE agents SET applied_version = GREATEST(applied_version, $1), last_ack_at = now(), last_error = NULL, sync_requested = false WHERE CAST(id AS varchar) = $2",
-            &[&body.version, &agent_id]).await
-    } else {
-        data.db.execute("UPDATE agents SET last_error = $1, last_ack_at = now() WHERE CAST(id AS varchar) = $2", &[&err, &agent_id]).await
-    };
+    let res = data
+        .db
+        .execute(
+            "UPDATE agents SET
+            applied_version = CASE WHEN $3 THEN $1 ELSE applied_version END,
+            last_ack_at = now(),
+            last_error = $4,
+            sync_requested = CASE WHEN $3 AND $1 = state.version THEN false ELSE sync_requested END
+         FROM publish_state state
+         WHERE state.id = 1 AND CAST(agents.id AS varchar) = $2 AND COALESCE(enabled, true)
+           AND $1 BETWEEN GREATEST(applied_version, 1) AND state.version",
+            &[&body.version, &agent_id, &ok, &err],
+        )
+        .await;
     match res {
-        Ok(_) => HttpResponse::Ok().json(serde_json::json!({"recorded": true})),
+        Ok(1) => HttpResponse::Ok().json(serde_json::json!({"recorded": true})),
+        Ok(_) => HttpResponse::Conflict()
+            .json(serde_json::json!({"error": "acknowledgment version is outside the publication window"})),
         Err(e) => {
             warn!("agent_ack: {}", full_error_string(&e));
             HttpResponse::InternalServerError().finish()

@@ -468,6 +468,17 @@ pub fn secondary_zone_path(base: &Path, zone_id: &str) -> std::path::PathBuf {
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
+struct SecondaryTransferAttempt {
+    attempted_at: u64,
+    duration_ms: u64,
+    outcome: String,
+    error: Option<String>,
+    peer: Option<String>,
+    key_name: Option<String>,
+    serial: Option<u32>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
 pub struct SecondaryReplicaObservation {
     replica: String,
     attempted_at: u64,
@@ -475,6 +486,8 @@ pub struct SecondaryReplicaObservation {
     outcome: String,
     last_success_at: Option<u64>,
     error: Option<String>,
+    #[serde(default)]
+    history: Vec<SecondaryTransferAttempt>,
 }
 
 pub async fn secondary_replica_observations(path: &Path) -> Vec<SecondaryReplicaObservation> {
@@ -500,7 +513,7 @@ pub async fn secondary_replica_observations(path: &Path) -> Vec<SecondaryReplica
             continue;
         };
         let mut data = String::new();
-        if file.take(4097).read_to_string(&mut data).await.is_ok() && data.len() <= 4096 {
+        if file.take(65_537).read_to_string(&mut data).await.is_ok() && data.len() <= 65_536 {
             if let Ok(observation) = toml::from_str::<SecondaryReplicaObservation>(&data) {
                 observations.push(observation);
             }

@@ -1317,29 +1317,47 @@ async fn refresh_secondary(
         .ok_or_else(|| format!("secondary {requested_zone} has no file-backed zone store"))?;
     let destination = zone_dir.join(file);
 
-    let started = Instant::now();
-    let mut last_error = String::from("AXFR failed without an error detail");
+    #[cfg(feature = "__dnssec")]
+    let key_name = master.tsig.as_ref().map(|tsig| tsig.name.clone());
+    #[cfg(not(feature = "__dnssec"))]
+    let key_name = None;
+
+    let mut last_error = String::new();
     for attempt in 0..3 {
-        match fetch_zone_axfr(&master, requested_zone.clone().into(), zone_dir).await {
-            Ok(records) => match atomically_install_axfr(&requested_zone, &destination, &records) {
-                Ok(changed) => {
-                    info!(%requested_zone, %source, changed, "secondary AXFR from configured primary validated");
-                    if let Err(error) = secondary_status::record(&destination, started, Ok(changed))
-                    {
-                        tracing::debug!("secondary status write failed: {error}");
-                    }
-                    return Ok(changed);
-                }
-                Err(error) => last_error = error,
-            },
+        let started = Instant::now();
+        let mut serial = None;
+        let result = fetch_zone_axfr(&master, requested_zone.clone().into(), zone_dir)
+            .await
+            .and_then(|records| {
+                let changed = atomically_install_axfr(&requested_zone, &destination, &records)?;
+                serial = records.first().and_then(|record| match record.data() {
+                    RData::SOA(soa) => Some(soa.serial()),
+                    _ => None,
+                });
+                Ok(changed)
+            });
+        #[cfg(feature = "prometheus-metrics")]
+        secondary_status::record_metrics(started, result.as_ref().copied().map_err(String::as_str));
+        if let Err(error) = secondary_status::record(
+            &destination,
+            started,
+            master.address,
+            key_name.clone(),
+            serial,
+            result.as_ref().copied().map_err(String::as_str),
+        ) {
+            tracing::debug!("secondary status write failed: {error}");
+        }
+        match result {
+            Ok(changed) => {
+                info!(%requested_zone, %source, changed, "secondary AXFR from configured primary validated");
+                return Ok(changed);
+            }
             Err(error) => last_error = error,
         }
         if attempt < 2 {
             retry_notify_delay(attempt).await;
         }
-    }
-    if let Err(error) = secondary_status::record(&destination, started, Err(&last_error)) {
-        tracing::debug!("secondary status write failed: {error}");
     }
     Err(format!(
         "AXFR refresh for {requested_zone} failed after three attempts: {last_error}"
@@ -1581,16 +1599,35 @@ fn atomically_install_axfr(
         ));
     }
 
-    // NOTIFY and the SOA timer can finish transfers concurrently. Keep the
-    // serial comparison and rename in the same critical section.
-    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _install = INSTALL
-        .lock()
-        .map_err(|_| "AXFR installation lock poisoned")?;
-    let old_records = fs::read_to_string(destination)
-        .ok()
-        .and_then(|old| ZoneParser::new(old, None, Some(zone.clone())).parse().ok())
-        .map(|(_, records)| records);
+    let parent = destination
+        .parent()
+        .ok_or_else(|| String::from("zone file path has no parent directory"))?;
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| String::from("zone file path has no valid file name"))?;
+    // A shared secondary volume can have multiple writer processes. Serialize
+    // comparison and replacement per zone, including across replicas.
+    let lock_dir = parent.join(".secondary-status").join(file_name);
+    fs::create_dir_all(&lock_dir)
+        .map_err(|error| format!("create AXFR lock directory: {error}"))?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_dir.join("install.lock"))
+        .map_err(|error| format!("open AXFR installation lock: {error}"))?;
+    lock.try_lock()
+        .map_err(|error| format!("acquire AXFR installation lock: {error}"))?;
+    let old_records = match fs::read_to_string(destination) {
+        Ok(old) => ZoneParser::new(old, None, Some(zone.clone()))
+            .parse()
+            .ok()
+            .map(|(_, records)| records),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("read installed AXFR file: {error}")),
+    };
     if let Some(old_records) = old_records {
         let old_soa = old_records.values().find_map(|rrset| {
             rrset
@@ -1624,13 +1661,6 @@ fn atomically_install_axfr(
         }
     }
 
-    let parent = destination
-        .parent()
-        .ok_or_else(|| String::from("zone file path has no parent directory"))?;
-    let file_name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| String::from("zone file path has no valid file name"))?;
     let temp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
     let result = (|| -> Result<(), String> {
         let mut file = OpenOptions::new()
@@ -2196,6 +2226,22 @@ stores = {{ type = "file", zone_path = "example.zone" }}
 
         assert!(atomically_install_axfr(&zone, &path, &transfer_records(2, "192.0.2.2")).unwrap());
         let last_known_good = fs::read(&path).unwrap();
+        let lock = OpenOptions::new()
+            .write(true)
+            .open(
+                dir.path()
+                    .join(".secondary-status/example.zone/install.lock"),
+            )
+            .unwrap();
+        lock.try_lock().unwrap();
+        let newer = transfer_records(3, "192.0.2.3");
+        let blocked = atomically_install_axfr(&zone, &path, &newer).unwrap_err();
+        assert!(
+            blocked.contains("acquire AXFR installation lock"),
+            "{blocked}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), last_known_good);
+        drop(lock);
 
         assert!(!atomically_install_axfr(&zone, &path, &transfer_records(2, "192.0.2.2")).unwrap());
         assert!(atomically_install_axfr(&zone, &path, &transfer_records(2, "192.0.2.99")).is_err());
