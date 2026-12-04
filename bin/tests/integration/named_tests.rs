@@ -948,7 +948,7 @@ address = "127.0.0.1:{denied_port}"
     }));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_secondary_fails_closed_after_primary_is_unavailable() {
     let zone = "$ORIGIN expire.test.\n$TTL 30\n@ IN SOA ns.expire.test. hostmaster.expire.test. 1 1 1 3 1\n@ IN NS ns.expire.test.\nns IN A 192.0.2.1\nwww IN A 192.0.2.9\n";
     let primary_config = r#"
@@ -964,6 +964,35 @@ file = "primary.zone"
         .ports
         .get_v4(Protocol::Tcp)
         .expect("primary TCP listener");
+    let proxy = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let master_port = proxy.local_addr().unwrap().port();
+    // The proxy forwards the initial AXFR, then accepts refresh TCP connections
+    // without responding. The zone must expire while the transfer is in flight.
+    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let proxy_task = tokio::spawn({
+        // The proxy forwards the initial AXFR, then accepts refresh TCP connections
+        // without responding. The zone must expire while the transfer is in flight.
+        let stalled = stalled.clone();
+        async move {
+            let mut stalled_connections = Vec::new();
+            while let Ok((mut client, _)) = proxy.accept().await {
+                if stalled.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                    stalled.store(2, std::sync::atomic::Ordering::SeqCst);
+                    stalled_connections.push(client);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if let Ok(mut upstream) =
+                        tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, primary_port)).await
+                    {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                });
+            }
+        }
+    });
     let secondary_config = format!(
         r#"
 listen_addrs_ipv4 = ["127.0.0.1"]
@@ -972,7 +1001,7 @@ zone = "expire.test"
 zone_type = "Secondary"
 file = "secondary.zone"
 [[zones.masters]]
-address = "127.0.0.1:{primary_port}"
+address = "127.0.0.1:{master_port}"
 "#
     );
     let secondary = TestServer::start_temporary_with_zone_writes(
@@ -998,8 +1027,7 @@ address = "127.0.0.1:{primary_port}"
         matches!(record.data(), RData::A(address) if *address == A::new(192, 0, 2, 9))
     }));
 
-    let mut primary = primary;
-    primary.stop();
+    stalled.store(1, std::sync::atomic::Ordering::SeqCst);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         let response = query_message(&mut client, name.clone(), RecordType::A)
@@ -1018,6 +1046,25 @@ address = "127.0.0.1:{primary_port}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    assert_eq!(stalled.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let replica = std::env::var("DNS_REPLICA_ID")
+        .unwrap_or_else(|_| hostname::get().unwrap().to_string_lossy().into_owned());
+    let status_file = format!(".secondary-status/secondary.zone/{replica}.toml");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let status = secondary.read_temporary_file(&status_file);
+        let status: toml::Value = toml::from_str(&status).unwrap();
+        if status.get("outcome").and_then(toml::Value::as_str) == Some("failed") {
+            assert!(status.get("error").and_then(toml::Value::as_str).is_some());
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stalled transfer did not fail within the timeout: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    proxy_task.abort();
 }
 
 #[tokio::test]
