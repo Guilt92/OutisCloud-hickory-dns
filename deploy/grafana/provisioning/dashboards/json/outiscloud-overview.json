@@ -2,35 +2,182 @@
   "uid": "outiscloud-overview",
   "title": "OutisCloud Overview",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "panels": [
     {
       "id": 1,
       "type": "stat",
       "title": "Published zones",
-      "targets": [{"expr": "outis_zones_published", "refId": "A"}],
-      "gridPos": {"h": 6, "w": 6, "x": 0, "y": 0}
+      "targets": [
+        {
+          "expr": "outis_zones_published",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      }
     },
     {
       "id": 2,
       "type": "stat",
       "title": "Failed publications",
-      "targets": [{"expr": "outis_zones_failed", "refId": "A"}],
-      "gridPos": {"h": 6, "w": 6, "x": 6, "y": 0}
+      "targets": [
+        {
+          "expr": "outis_zones_failed",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      }
     },
     {
       "id": 3,
       "type": "timeseries",
       "title": "DNS responses by code",
-      "targets": [{"expr": "sum by (code) (rate(hickory_response_codes_total[5m]))", "refId": "A"}],
-      "gridPos": {"h": 9, "w": 12, "x": 0, "y": 6}
+      "targets": [
+        {
+          "expr": "sum by (code) (rate(hickory_response_codes_total[5m]))",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      }
     },
     {
       "id": 4,
       "type": "timeseries",
       "title": "Agents out of sync",
-      "targets": [{"expr": "outis_agents_out_of_sync", "refId": "A"}],
-      "gridPos": {"h": 9, "w": 12, "x": 12, "y": 6}
+      "targets": [
+        {
+          "expr": "outis_agents_out_of_sync",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "DNS responses without SERVFAIL",
+      "description": "fraction of responses",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        }
+      },
+      "targets": [
+        {
+          "expr": "1 - (sum(rate(hickory_response_codes_total{code=\"serv_fail\"}[5m])) or 0) / (sum(rate(hickory_response_codes_total[5m])) > 0)",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 15
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "DNS response error budget burn",
+      "description": "1h SERVFAIL fraction divided by the selected error budget",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        }
+      },
+      "targets": [
+        {
+          "expr": "((sum(rate(hickory_response_codes_total{code=\"serv_fail\"}[1h])) or 0) / (sum(rate(hickory_response_codes_total[1h])) > 0)) / ${dns_error_budget:raw}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 15
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Time since latest zone publication",
+      "description": "Seconds since the last recorded publication",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "targets": [
+        {
+          "expr": "time() - (outis_last_publish_timestamp_seconds > 0)",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Control API p95 latency",
+      "description": "Request-duration histogram estimate in seconds",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(control_api_http_requests_duration_seconds_bucket[5m])))",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      }
     }
-  ]
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "dns_error_budget",
+        "label": "Allowed SERVFAIL fraction",
+        "type": "custom",
+        "query": "0.001,0.0001,0.01",
+        "current": {
+          "selected": true,
+          "text": "0.001",
+          "value": "0.001"
+        }
+      }
+    ]
+  }
 }

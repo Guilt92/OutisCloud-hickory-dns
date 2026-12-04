@@ -1,0 +1,39 @@
+rule_files:
+  - outis-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'hickory_ready{job="hickory-dns",instance="healthy"}'
+        values: '1+0x8'
+      - series: 'up{job="hickory-dns",instance="healthy"}'
+        values: '1+0x8'
+      - series: 'hickory_ready{job="hickory-dns",instance="unready"}'
+        values: '0+0x8'
+      - series: 'up{job="hickory-dns",instance="unready"}'
+        values: '1+0x8'
+      - series: 'up{job="hickory-dns",instance="unreachable"}'
+        values: '0+0x8'
+      - series: 'hickory_response_codes_total{job="hickory-dns",instance="healthy",code="serv_fail"}'
+        values: '0+120x8'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: DNSReadinessFailing
+        exp_alerts:
+          - exp_labels: { job: hickory-dns, instance: unready, severity: critical }
+            exp_annotations:
+              summary: DNS readiness probe is failing
+              runbook_url: https://github.com/Guilt92/OutisCloud-hickory-dns/blob/main/docs/OPERATIONS.md#monitoring
+          - exp_labels: { job: hickory-dns, instance: unreachable, severity: critical }
+            exp_annotations:
+              summary: DNS readiness probe is failing
+              runbook_url: https://github.com/Guilt92/OutisCloud-hickory-dns/blob/main/docs/OPERATIONS.md#monitoring
+      - eval_time: 8m
+        alertname: HighServFailRate
+        exp_alerts:
+          - exp_labels: { job: hickory-dns, instance: healthy, code: serv_fail, severity: warning }
+            exp_annotations:
+              summary: Elevated SERVFAIL rate
+              runbook_url: https://github.com/Guilt92/OutisCloud-hickory-dns/blob/main/docs/OPERATIONS.md#monitoring

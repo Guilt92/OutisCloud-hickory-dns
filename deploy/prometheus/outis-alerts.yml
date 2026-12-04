@@ -33,14 +33,14 @@ groups:
   - name: outis-dns
     rules:
       - alert: DNSReadinessFailing
-        expr: probe_success{job="hickory-dns"} == 0
+        expr: hickory_ready{job="hickory-dns"} == 0 or up{job="hickory-dns"} == 0
         for: 2m
         labels: { severity: critical }
         annotations:
           summary: "DNS readiness probe is failing"
           runbook_url: "https://github.com/Guilt92/OutisCloud-hickory-dns/blob/main/docs/OPERATIONS.md#monitoring"
       - alert: HighServFailRate
-        expr: rate(hickory_response_codes_total{code="ServFail"}[5m]) > 1
+        expr: rate(hickory_response_codes_total{code="serv_fail"}[5m]) > 1
         for: 5m
         labels: { severity: warning }
         annotations:

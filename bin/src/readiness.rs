@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Shared serving readiness state for the DNS process.
 ///
 /// `/health` only proves that the HTTP listener is alive. `/ready` additionally
-/// requires that listeners were configured, the catalog loaded and the latest
-/// publication/reload succeeded within the freshness window.
+/// requires configured listeners, a successfully loaded catalog, and a recent
+/// runtime heartbeat. A failed reload keeps readiness false until recovery.
 #[derive(Clone, Default)]
 pub(crate) struct Readiness {
     inner: Arc<Inner>,
@@ -27,6 +27,12 @@ impl Readiness {
 
     pub(crate) fn mark_ready(&self) {
         self.inner.ready.store(true, Ordering::SeqCst);
+        self.inner
+            .last_success_unix_secs
+            .store(now_secs(), Ordering::SeqCst);
+    }
+
+    pub(crate) fn heartbeat(&self) {
         self.inner
             .last_success_unix_secs
             .store(now_secs(), Ordering::SeqCst);
@@ -68,6 +74,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(1));
         assert!(!r.is_ready(0));
         r.mark_not_ready();
+        r.heartbeat();
         assert!(!r.is_ready(300));
     }
 }

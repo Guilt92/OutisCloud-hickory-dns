@@ -199,7 +199,11 @@ async fn test_prometheus_endpoint_startup() {
 async fn test_health_and_ready_endpoints() {
     subscribe();
 
-    let server = TestServer::start("example_forwarder.toml");
+    let server = TestServer::start_temporary_with_env(
+        "listen_addrs_ipv4 = [\"127.0.0.1\"]",
+        &[],
+        &[("PROMETHEUS_TOKEN", "isolated-exporter-token")],
+    );
     let port = server
         .ports
         .get_v4(ServerProtocol::PrometheusMetrics)
@@ -215,7 +219,26 @@ async fn test_health_and_ready_endpoints() {
     assert_eq!(ready.text().await.unwrap(), "ready\n");
 
     let missing = reqwest::get(format!("{base}/not-a-route")).await.unwrap();
-    assert_eq!(missing.status(), reqwest::StatusCode::OK);
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    let metrics = reqwest::get(format!("{base}/metrics")).await.unwrap();
+    assert_eq!(metrics.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let legacy_metrics = reqwest::get(format!("{base}/")).await.unwrap();
+    assert_eq!(legacy_metrics.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let authorized = reqwest::Client::new()
+        .get(format!("{base}/metrics"))
+        .bearer_auth("isolated-exporter-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authorized.status(), reqwest::StatusCode::OK);
+    assert!(
+        authorized
+            .text()
+            .await
+            .unwrap()
+            .lines()
+            .any(|line| line == "hickory_ready 1")
+    );
 }
 
 #[tokio::test]

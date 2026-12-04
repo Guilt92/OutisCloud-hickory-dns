@@ -144,27 +144,39 @@ impl Service<Request<Incoming>> for PrometheusService {
                 .expect("static header/body")));
         }
 
-        if path == "/metrics" {
-            if let Some(want) = &self.metrics_token {
-                let got = req
-                    .headers()
-                    .get(http::header::AUTHORIZATION)
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|h| h.strip_prefix("Bearer "))
-                    .unwrap_or("");
-                if !token_matches(got, want) {
-                    return ready(Ok(Response::builder()
-                        .status(http::StatusCode::UNAUTHORIZED)
-                        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                        .body("unauthorized\n".to_string())
-                        .expect("static header/body")));
-                }
+        if !matches!(path, "/metrics" | "/") {
+            return ready(Ok(Response::builder()
+                .status(http::StatusCode::NOT_FOUND)
+                .body(String::new())
+                .expect("static response")));
+        }
+        if let Some(want) = &self.metrics_token {
+            let got = req
+                .headers()
+                .get(http::header::AUTHORIZATION)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|h| h.strip_prefix("Bearer "))
+                .unwrap_or("");
+            if !token_matches(got, want) {
+                return ready(Ok(Response::builder()
+                    .status(http::StatusCode::UNAUTHORIZED)
+                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body("unauthorized\n".to_string())
+                    .expect("static header/body")));
             }
         }
 
+        let mut metrics = self.handle.render();
+        metrics.push_str("# HELP hickory_ready Whether authoritative DNS is ready to serve.\n");
+        metrics.push_str("# TYPE hickory_ready gauge\n");
+        metrics.push_str(if self.readiness.is_ready(READY_MAX_AGE_SECS) {
+            "hickory_ready 1\n"
+        } else {
+            "hickory_ready 0\n"
+        });
         let response_builder =
             Response::builder().header(CONTENT_TYPE, "text/plain; version=0.0.4");
-        match response_builder.body(self.handle.render()) {
+        match response_builder.body(metrics) {
             Ok(response) => ready(Ok(response)),
             Err(e) => ready(Err(Box::new(e))),
         }

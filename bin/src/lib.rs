@@ -262,6 +262,7 @@ impl DnsServer {
 
         let config_path = Path::new(&config);
         info!("loading configuration from: {config_path:?}");
+        let loaded_config_fingerprint = zone_fingerprint(config_path);
         let mut config = Config::read_config(config_path)
             .map_err(|err| format!("failed to read config file from {config_path:?}: {err}"))?;
         // Everything except the zone list needs a process restart to change
@@ -663,7 +664,20 @@ impl DnsServer {
         }
 
         #[cfg(feature = "prometheus-metrics")]
-        readiness.mark_ready();
+        {
+            readiness.mark_ready();
+            let state = readiness.clone();
+            let shutdown = server.shutdown_token().clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(StdDuration::from_secs(30));
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tick.tick() => state.heartbeat(),
+                    }
+                }
+            });
+        }
 
         // Drop privileges on Unix systems if running as root.
         #[cfg(target_family = "unix")]
@@ -753,6 +767,11 @@ impl DnsServer {
                         );
                     }
                 }
+            }
+            // The first publication can land between reading the initial
+            // configuration and installing the watches.
+            if zone_fingerprint(&cfg_watch_path) != loaded_config_fingerprint {
+                let _ = watch_reload_tx.send(ReloadReason::Publication);
             }
             for evt in rx {
                 let Ok(evt) = evt else { continue };
