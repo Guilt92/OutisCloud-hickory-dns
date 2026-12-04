@@ -313,7 +313,13 @@ fn rewrap_directory_with(
     }
     let mut plaintext = Vec::with_capacity(files.len());
     for (path, bytes) in files {
-        plaintext.push((path, decrypt_with_key(&bytes, old_key)?));
+        let reference = SigningReference::parse(&bytes)?.is_some();
+        let data = if reference {
+            bytes
+        } else {
+            decrypt_with_key(&bytes, old_key)?
+        };
+        plaintext.push((path, data, reference));
     }
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -321,13 +327,17 @@ fn rewrap_directory_with(
     #[cfg(unix)]
     fs::set_permissions(&destination, fs::Permissions::from_mode(0o700))?;
     let result = (|| {
-        for (path, bytes) in &plaintext {
+        for (path, bytes, reference) in &plaintext {
             let target = destination.join(path);
             let parent = target.parent().ok_or(KeyStoreError::Crypto)?;
             fs::create_dir_all(parent)?;
             #[cfg(unix)]
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-            atomic_replace(&target, &seal(bytes)?)?;
+            if *reference {
+                atomic_replace(&target, bytes)?;
+            } else {
+                atomic_replace(&target, &seal(bytes)?)?;
+            }
         }
         Ok::<(), KeyStoreError>(())
     })();
@@ -590,7 +600,10 @@ fn migrate_directory_inner(
             continue;
         }
         let bytes = fs::read(&path)?;
-        if bytes.starts_with(MAGIC) || bytes.starts_with(MANAGED_MAGIC) {
+        if bytes.starts_with(MAGIC)
+            || bytes.starts_with(MANAGED_MAGIC)
+            || SigningReference::parse(&bytes)?.is_some()
+        {
             continue;
         }
         let envelope = encrypt_with_key(&bytes, key)?;
@@ -1070,4 +1083,32 @@ fn signing_reference_sends_only_a_digest_and_rejects_bad_signatures() {
     server.join().unwrap();
     encoded.push(b'x');
     assert!(SigningReference::parse(&encoded).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn offline_wrap_tools_preserve_public_references() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let destination = root.path().join("destination");
+    fs::create_dir(&source).unwrap();
+    let mut reference = SIGNING_REFERENCE_MAGIC.to_vec();
+    reference.extend_from_slice(
+        format!("13\nhandle\n{}\n", data_encoding::BASE64.encode(&[3; 64])).as_bytes(),
+    );
+    fs::write(source.join("provider.pem"), &reference).unwrap();
+    fs::write(source.join("local.pem"), b"local fixture").unwrap();
+    assert_eq!(migrate_directory(&source, &[1; 32]).unwrap(), 1);
+    assert_eq!(
+        rewrap_directory(&source, &destination, &[1; 32], &[2; 32]).unwrap(),
+        2
+    );
+    assert_eq!(
+        fs::read(destination.join("provider.pem")).unwrap(),
+        reference
+    );
+    assert_eq!(
+        decrypt_with_key(&fs::read(destination.join("local.pem")).unwrap(), &[2; 32]).unwrap(),
+        b"local fixture"
+    );
 }
