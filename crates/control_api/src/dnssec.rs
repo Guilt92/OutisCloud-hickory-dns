@@ -528,6 +528,36 @@ fn missing_ds_keys(
         .collect()
 }
 
+fn expected_key_ds(
+    domain: &str,
+    tag: i32,
+    algorithm: &str,
+    public_key: &str,
+    status: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let algorithm = parse_algorithm(algorithm).ok_or("unsupported algorithm")?;
+    let key = data_encoding::BASE64
+        .decode(public_key.as_bytes())
+        .map_err(|_| "invalid public key encoding")?;
+    let expected_len = match algorithm {
+        Algorithm::ECDSAP256SHA256 => 64,
+        Algorithm::ECDSAP384SHA384 => 96,
+        Algorithm::ED25519 => 32,
+        _ => return Err("unsupported algorithm".into()),
+    };
+    if key.len() != expected_len {
+        return Err("invalid public key length".into());
+    }
+    let mut records = ds_records(domain, algorithm, &key)?;
+    for record in &mut records {
+        if record["key_tag"].as_i64() != Some(i64::from(tag)) {
+            return Err("stored key tag does not match public key".into());
+        }
+        record["key_status"] = serde_json::json!(status);
+    }
+    Ok(records)
+}
+
 /// Verify that the parent publishes the DS records for every live key and
 /// report missing/stale entries (DNSSEC-006). Read-only: no state is changed.
 pub async fn ds_status(
@@ -574,19 +604,21 @@ pub async fn ds_status(
         Err(e) => return db_err("ds-status keys", &e),
     };
     let mut expected = Vec::new();
-    for r in rows {
-        let tag: i32 = r.get(0);
-        let alg_s: String = r.get(1);
-        let pk_b64: String = r.get(2);
-        let status: String = r.get(3);
-        let alg = parse_algorithm(&alg_s).unwrap_or(Algorithm::ECDSAP256SHA256);
-        let pk = data_encoding::BASE64
-            .decode(pk_b64.as_bytes())
-            .unwrap_or_default();
-        for mut ds in ds_records(&access.domain, alg, &pk).unwrap_or_default() {
-            ds["key_tag"] = serde_json::json!(tag);
-            ds["key_status"] = serde_json::json!(status);
-            expected.push(ds);
+    for row in rows {
+        let tag: i32 = row.get(0);
+        let algorithm: String = row.get(1);
+        let public_key: String = row.get(2);
+        let status: String = row.get(3);
+        match expected_key_ds(&access.domain, tag, &algorithm, &public_key, &status) {
+            Ok(records) => expected.extend(records),
+            Err(error) => {
+                warn!(
+                    "invalid DNSSEC key metadata for zone {}: {}",
+                    zone_id, error
+                );
+                return HttpResponse::InternalServerError()
+                    .json(serde_json::json!({"error": "invalid_dnssec_key_metadata"}));
+            }
         }
     }
     let found = match ext::lookup_ds(data.verify_resolver, &access.domain).await {
@@ -1174,6 +1206,17 @@ mod unit_tests {
                     .starts_with("Example.COM. IN DS ")
             );
         }
+    }
+
+    #[test]
+    fn parent_ds_expectations_reject_corrupt_key_metadata() {
+        let key = generate_key(Algorithm::ED25519).unwrap();
+        let public = data_encoding::BASE64.encode(&key.public_key);
+        let tag = i32::from(key.key_tag);
+        assert!(expected_key_ds("example.test", tag, "ED25519", &public, "new").is_ok());
+        assert!(expected_key_ds("example.test", tag ^ 1, "ED25519", &public, "new").is_err());
+        assert!(expected_key_ds("example.test", tag, "unknown", &public, "new").is_err());
+        assert!(expected_key_ds("example.test", tag, "ED25519", "", "new").is_err());
     }
 
     #[test]
