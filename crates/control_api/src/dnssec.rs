@@ -253,6 +253,15 @@ pub const SCHEMA: &str = "
         ON dnssec_keys(zone_id) WHERE status = 'active';
     CREATE UNIQUE INDEX IF NOT EXISTS idx_dnssec_keys_one_new_per_zone
         ON dnssec_keys(zone_id) WHERE status = 'new';
+    CREATE TABLE IF NOT EXISTS dnssec_parent_observations (
+        zone_id UUID PRIMARY KEY REFERENCES zones(id) ON DELETE CASCADE,
+        domain TEXT NOT NULL,
+        expected_ds JSONB NOT NULL,
+        found_ds JSONB,
+        state TEXT NOT NULL CHECK (state IN ('matched', 'mismatch', 'unavailable')),
+        checked_at TIMESTAMPTZ NOT NULL,
+        state_since TIMESTAMPTZ NOT NULL
+    );
 ";
 
 // ---------------------------------------------------------------------------
@@ -521,6 +530,7 @@ fn missing_ds_keys(
             !expected.iter().any(|alternative| {
                 candidate["key_tag"] == alternative["key_tag"]
                     && candidate["algorithm"] == alternative["algorithm"]
+                    && candidate["key_status"] == alternative["key_status"]
                     && found.iter().any(|record| ds_equal(alternative, record))
             })
         })
@@ -558,6 +568,136 @@ fn expected_key_ds(
     Ok(records)
 }
 
+async fn load_expected_ds(
+    data: &AppState,
+    zone_id: &str,
+    domain: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let rows = data
+        .db
+        .query(
+            "SELECT key_tag, algorithm, public_key, status FROM dnssec_keys
+         WHERE zone_id = $1::text::uuid AND status IN ('active', 'new')
+         ORDER BY status, id",
+            &[&zone_id],
+        )
+        .await
+        .map_err(|error| full_error_string(&error))?;
+    let mut expected = Vec::new();
+    for row in rows {
+        expected.extend(expected_key_ds(
+            domain,
+            row.get(0),
+            row.get::<_, &str>(1),
+            row.get::<_, &str>(2),
+            row.get::<_, &str>(3),
+        )?);
+    }
+    Ok(expected)
+}
+
+fn compare_ds(
+    expected: &[serde_json::Value],
+    found: &[serde_json::Value],
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>, bool) {
+    let missing = missing_ds_keys(expected, found);
+    let stale: Vec<_> = found
+        .iter()
+        .filter(|record| !expected.iter().any(|key| ds_equal(key, record)))
+        .cloned()
+        .collect();
+    let published = !found.is_empty() && missing.is_empty() && stale.is_empty();
+    (missing, stale, published)
+}
+
+pub(crate) async fn poll_parent_ds(data: &AppState) -> Result<(), tokio_postgres::Error> {
+    let zones = data
+        .db
+        .query(
+            "SELECT z.id::text, z.domain FROM zones z
+         LEFT JOIN dnssec_parent_observations o ON o.zone_id = z.id
+         WHERE z.dnssec_enabled
+           AND (o.checked_at IS NULL OR o.checked_at < now() - interval '5 minutes')
+         ORDER BY o.checked_at NULLS FIRST, z.id LIMIT 50",
+            &[],
+        )
+        .await?;
+    for zone in zones {
+        let id: &str = zone.get(0);
+        let domain: &str = zone.get(1);
+        let checked_at = chrono::Utc::now();
+        let (expected, found) = match load_expected_ds(data, id, domain).await {
+            Ok(expected) => {
+                let found = ext::lookup_ds(data.verify_resolver, domain).await;
+                (expected, found)
+            }
+            Err(error) => (Vec::new(), Err(error)),
+        };
+        let (state, found, mismatch) = match found {
+            Ok(found) => {
+                let (missing, stale, published) = compare_ds(&expected, &found);
+                (
+                    if published { "matched" } else { "mismatch" },
+                    Some(serde_json::json!(found)),
+                    (!published).then_some((missing, stale)),
+                )
+            }
+            Err(error) => {
+                warn!(
+                    "DNSSEC parent observation failed for zone {}: {}",
+                    id, error
+                );
+                ("unavailable", None, None)
+            }
+        };
+        let expected = serde_json::json!(expected);
+        let saved = data
+            .db
+            .query_opt(
+                "INSERT INTO dnssec_parent_observations AS o
+               (zone_id, domain, expected_ds, found_ds, state, checked_at, state_since)
+             SELECT z.id, z.domain, $3, $4, $5, $6, $6 FROM zones z
+             WHERE z.id = $1::text::uuid AND z.domain = $2 AND z.dnssec_enabled
+             ON CONFLICT (zone_id) DO UPDATE SET
+               domain = EXCLUDED.domain, expected_ds = EXCLUDED.expected_ds,
+               found_ds = EXCLUDED.found_ds, state = EXCLUDED.state,
+               checked_at = EXCLUDED.checked_at,
+               state_since = CASE WHEN o.domain = EXCLUDED.domain
+                                  AND o.expected_ds = EXCLUDED.expected_ds
+                                  AND o.state = EXCLUDED.state
+                                  AND o.checked_at >= EXCLUDED.checked_at - interval '10 minutes'
+                                  THEN o.state_since ELSE EXCLUDED.checked_at END
+             WHERE o.checked_at < EXCLUDED.checked_at
+             RETURNING state_since = checked_at",
+                &[&id, &domain, &expected, &found, &state, &checked_at],
+            )
+            .await?;
+        if let (Some((missing, stale)), true) =
+            (mismatch, saved.is_some_and(|row| row.get::<_, bool>(0)))
+        {
+            dispatch_ds_mismatch(data, id, domain, &missing, &stale).await;
+        }
+    }
+    Ok(())
+}
+
+pub fn spawn_parent_ds_worker(data: AppState) {
+    if std::env::var("DNSSEC_PARENT_POLL").as_deref() != Ok("true") {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = poll_parent_ds(&data).await {
+                warn!(
+                    "DNSSEC parent polling failed: {}",
+                    full_error_string(&error)
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
+}
+
 /// Verify that the parent publishes the DS records for every live key and
 /// report missing/stale entries (DNSSEC-006). Read-only: no state is changed.
 pub async fn ds_status(
@@ -591,36 +731,17 @@ pub async fn ds_status(
             "message": "DNSSEC is not enabled for this zone"
         }));
     }
-    let rows = match data
-        .db
-        .query(
-            "SELECT key_tag, algorithm, public_key, status FROM dnssec_keys \
-             WHERE CAST(zone_id AS varchar) = $1 AND status <> 'retired'",
-            &[&zone_id],
-        )
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return db_err("ds-status keys", &e),
-    };
-    let mut expected = Vec::new();
-    for row in rows {
-        let tag: i32 = row.get(0);
-        let algorithm: String = row.get(1);
-        let public_key: String = row.get(2);
-        let status: String = row.get(3);
-        match expected_key_ds(&access.domain, tag, &algorithm, &public_key, &status) {
-            Ok(records) => expected.extend(records),
-            Err(error) => {
-                warn!(
-                    "invalid DNSSEC key metadata for zone {}: {}",
-                    zone_id, error
-                );
-                return HttpResponse::InternalServerError()
-                    .json(serde_json::json!({"error": "invalid_dnssec_key_metadata"}));
-            }
+    let expected = match load_expected_ds(&data, &zone_id, &access.domain).await {
+        Ok(records) => records,
+        Err(error) => {
+            warn!(
+                "cannot load DNSSEC expectations for zone {}: {}",
+                zone_id, error
+            );
+            return HttpResponse::InternalServerError()
+                .json(serde_json::json!({"error": "dnssec_expectations_unavailable"}));
         }
-    }
+    };
     let found = match ext::lookup_ds(data.verify_resolver, &access.domain).await {
         Ok(v) => v,
         Err(e) => {
@@ -629,25 +750,9 @@ pub async fn ds_status(
             }));
         }
     };
-    let missing = missing_ds_keys(&expected, &found);
-    let stale: Vec<serde_json::Value> = found
-        .iter()
-        .filter(|f| !expected.iter().any(|e| ds_equal(e, f)))
-        .cloned()
-        .collect();
-    let published = !found.is_empty() && missing.is_empty() && stale.is_empty();
+    let (missing, stale, published) = compare_ds(&expected, &found);
     if !published {
-        automation::dispatch_event(
-            &data.db,
-            "dnssec.ds_mismatch",
-            "zone",
-            Some(&zone_id),
-            &serde_json::json!({
-                "zone_id": zone_id, "domain": access.domain,
-                "missing": missing, "stale": stale,
-            }),
-        )
-        .await;
+        dispatch_ds_mismatch(&data, &zone_id, &access.domain, &missing, &stale).await;
     }
     HttpResponse::Ok().json(serde_json::json!({
         "enabled": true,
@@ -659,6 +764,26 @@ pub async fn ds_status(
         "stale": stale,
         "checked_at": chrono::Utc::now().to_rfc3339(),
     }))
+}
+
+async fn dispatch_ds_mismatch(
+    data: &AppState,
+    zone_id: &str,
+    domain: &str,
+    missing: &[serde_json::Value],
+    stale: &[serde_json::Value],
+) {
+    automation::dispatch_event(
+        &data.db,
+        "dnssec.ds_mismatch",
+        "zone",
+        Some(zone_id),
+        &serde_json::json!({
+            "zone_id": zone_id, "domain": domain,
+            "missing": missing, "stale": stale,
+        }),
+    )
+    .await;
 }
 
 async fn publish(data: &AppState, zone_domain: &str) -> Option<String> {

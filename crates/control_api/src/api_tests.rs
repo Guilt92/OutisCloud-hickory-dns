@@ -10022,3 +10022,104 @@ async fn security_headers_are_present_and_auth_responses_are_not_cached() {
     );
     env.cleanup().await;
 }
+
+#[actix_web::test]
+async fn parent_ds_poll_persists_transitions_and_resets_after_a_gap() {
+    use hickory_proto::dnssec::{
+        Algorithm, DigestType,
+        rdata::{DNSSECRData, DS},
+    };
+    use hickory_proto::op::Message;
+    use hickory_proto::rr::{RData, Record};
+
+    let Some(mut env) = setup().await else { return };
+    let app = app!(env);
+    let token = env.token(&env.admin, "admin");
+    let zone = make_zone(&env, &app, &token, "parent-ds-poll.example").await;
+    let (status, body, raw) = call!(
+        app,
+        post,
+        &format!("/api/v1/zones/{zone}/dnssec/enable"),
+        Some(&token),
+        j(serde_json::json!({"algorithm":"ED25519"}))
+    );
+    assert_eq!(status, 201, "{raw}");
+    let expected = &body["keys"][0]["ds"][0];
+    let ds = DS::new(
+        expected["key_tag"].as_u64().unwrap() as u16,
+        Algorithm::ED25519,
+        DigestType::SHA256,
+        data_encoding::HEXLOWER_PERMISSIVE
+            .decode(expected["digest"].as_str().unwrap().as_bytes())
+            .unwrap(),
+    );
+    env.state.verify_resolver = fake_txt_resolver("no DS").await;
+    let db = &env.state.db;
+    let read =
+        || async {
+            let row = db.query_one(
+            "SELECT state, state_since, checked_at, found_ds FROM dnssec_parent_observations
+             WHERE zone_id = $1::text::uuid",
+            &[&zone],
+        ).await.unwrap();
+            (
+                row.get::<_, String>(0),
+                row.get::<_, chrono::DateTime<chrono::Utc>>(1),
+                row.get::<_, chrono::DateTime<chrono::Utc>>(2),
+                row.get::<_, Option<serde_json::Value>>(3),
+            )
+        };
+    let age = |minutes: i32| async move {
+        db.execute(
+            "UPDATE dnssec_parent_observations
+             SET checked_at = now() - ($1::int * interval '1 minute')",
+            &[&minutes],
+        )
+        .await
+        .unwrap();
+    };
+    dnssec::poll_parent_ds(&env.state).await.unwrap();
+    let first = read().await;
+    assert_eq!(first.0, "mismatch");
+    assert_eq!(first.1, first.2);
+    assert_eq!(first.3, Some(serde_json::json!([])));
+    dnssec::poll_parent_ds(&env.state).await.unwrap();
+    assert_eq!(read().await, first);
+    age(6).await;
+    dnssec::poll_parent_ds(&env.state).await.unwrap();
+    assert_eq!(read().await.1, first.1);
+    age(11).await;
+    dnssec::poll_parent_ds(&env.state).await.unwrap();
+    let restarted = read().await;
+    assert!(restarted.1 > first.1);
+    assert_eq!(restarted.1, restarted.2);
+
+    let resolver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    env.state.verify_resolver = resolver.local_addr().unwrap();
+    let responder = tokio::spawn(async move {
+        let mut bytes = [0; 512];
+        let (size, peer) = resolver.recv_from(&mut bytes).await.unwrap();
+        let query = Message::from_vec(&bytes[..size]).unwrap();
+        let question = &query.queries()[0];
+        let mut reply = Message::response(query.id(), query.op_code());
+        reply.add_query(question.clone());
+        reply.add_answer(Record::from_rdata(
+            question.name().clone(),
+            300,
+            RData::DNSSEC(DNSSECRData::DS(ds)),
+        ));
+        resolver
+            .send_to(&reply.to_vec().unwrap(), peer)
+            .await
+            .unwrap();
+    });
+    age(6).await;
+    dnssec::poll_parent_ds(&env.state).await.unwrap();
+    responder.await.unwrap();
+    let matched = read().await;
+    assert_eq!(matched.0, "matched");
+    assert!(matched.1 > restarted.1);
+    assert_eq!(matched.1, matched.2);
+    assert_eq!(matched.3.unwrap().as_array().unwrap().len(), 1);
+    env.cleanup().await;
+}
