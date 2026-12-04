@@ -509,6 +509,25 @@ fn ds_equal(expected: &serde_json::Value, found: &serde_json::Value) -> bool {
             .unwrap_or(false)
 }
 
+// A parent may publish either supported digest for a key. Match the complete
+// DS tuple first, then use an exact match to establish coverage for that key.
+fn missing_ds_keys(
+    expected: &[serde_json::Value],
+    found: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    expected
+        .iter()
+        .filter(|candidate| {
+            !expected.iter().any(|alternative| {
+                candidate["key_tag"] == alternative["key_tag"]
+                    && candidate["algorithm"] == alternative["algorithm"]
+                    && found.iter().any(|record| ds_equal(alternative, record))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Verify that the parent publishes the DS records for every live key and
 /// report missing/stale entries (DNSSEC-006). Read-only: no state is changed.
 pub async fn ds_status(
@@ -578,11 +597,7 @@ pub async fn ds_status(
             }));
         }
     };
-    let missing: Vec<serde_json::Value> = expected
-        .iter()
-        .filter(|e| !found.iter().any(|f| ds_equal(e, f)))
-        .cloned()
-        .collect();
+    let missing = missing_ds_keys(&expected, &found);
     let stale: Vec<serde_json::Value> = found
         .iter()
         .filter(|f| !expected.iter().any(|e| ds_equal(e, f)))
@@ -1159,6 +1174,27 @@ mod unit_tests {
                     .starts_with("Example.COM. IN DS ")
             );
         }
+    }
+
+    #[test]
+    fn one_matching_parent_digest_per_key_is_sufficient() {
+        let first = serde_json::json!({"key_tag":1,"algorithm":13,"digest_type":2,"digest":"AA"});
+        let alternative =
+            serde_json::json!({"key_tag":1,"algorithm":13,"digest_type":4,"digest":"BB"});
+        let replacement =
+            serde_json::json!({"key_tag":2,"algorithm":13,"digest_type":2,"digest":"CC"});
+        let expected = [first, alternative.clone(), replacement.clone()];
+        assert_eq!(
+            missing_ds_keys(&expected, &[alternative.clone()]),
+            vec![replacement.clone()]
+        );
+        let mut wrong = replacement.clone();
+        wrong["digest"] = serde_json::json!("DD");
+        assert_eq!(
+            missing_ds_keys(&expected, &[alternative.clone(), wrong]),
+            vec![replacement.clone()]
+        );
+        assert!(missing_ds_keys(&expected, &[alternative, replacement]).is_empty());
     }
 
     #[test]
