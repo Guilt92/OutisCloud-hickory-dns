@@ -775,12 +775,18 @@ async fn query_message(
         .await
         .map_err(|_| "resolver timed out".to_string())?
         .map_err(|e| e.to_string())?;
-    if from.ip() != resolver.ip() {
+    if from != resolver {
         return Err("answer from unexpected address".into());
     }
     let resp = Message::from_vec(&buf[..n]).map_err(|e| e.to_string())?;
     if resp.id() != msg.id() {
         return Err("mismatched transaction id".into());
+    }
+    if resp.message_type() != hickory_proto::op::MessageType::Response
+        || resp.queries() != msg.queries()
+        || resp.truncated()
+    {
+        return Err("invalid or truncated resolver response".into());
     }
     if resp.response_code() == ResponseCode::NXDomain {
         return Ok(resp);
@@ -789,6 +795,33 @@ async fn query_message(
         return Err(format!("resolver answered {}", resp.response_code()));
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dns_query_refuses_truncated_observation() {
+    use hickory_proto::op::Message;
+    use hickory_proto::rr::RecordType;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let resolver = socket.local_addr().unwrap();
+    let responder = tokio::spawn(async move {
+        let mut bytes = [0; 512];
+        let (size, peer) = socket.recv_from(&mut bytes).await.unwrap();
+        let query = Message::from_vec(&bytes[..size]).unwrap();
+        let mut response = Message::response(query.id(), query.op_code());
+        response.add_query(query.queries()[0].clone());
+        response.set_truncated(true);
+        socket
+            .send_to(&response.to_vec().unwrap(), peer)
+            .await
+            .unwrap();
+    });
+    let result = query_message(resolver, "example.test", RecordType::DS).await;
+    assert_eq!(
+        result.unwrap_err(),
+        "invalid or truncated resolver response"
+    );
+    responder.await.unwrap();
 }
 
 pub async fn lookup_records(
@@ -823,6 +856,11 @@ pub async fn lookup_ds(resolver: SocketAddr, name: &str) -> Result<Vec<serde_jso
     Ok(resp
         .answers()
         .iter()
+        .filter(|record| {
+            resp.queries().first().is_some_and(|query| {
+                record.name() == query.name() && record.dns_class() == query.query_class()
+            })
+        })
         .filter_map(|r| match r.data() {
             RData::DNSSEC(DNSSECRData::DS(ds)) => Some(serde_json::json!({
                 "key_tag": ds.key_tag(),
