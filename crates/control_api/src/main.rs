@@ -340,6 +340,7 @@ struct ZoneAccess {
     role: String,
     /// Lifecycle state from `zones.status` ("active", "held", "suspended", ...).
     status: String,
+    secondary: bool,
 }
 
 /// What a caller wants to do with a zone.
@@ -371,7 +372,7 @@ async fn zone_access_at(
             "SELECT z.domain, COALESCE(CAST(z.owner AS varchar), ''), \
                     (SELECT m.role FROM zone_members m WHERE m.zone_id = z.id AND CAST(m.user_id AS varchar) = $2), \
                     (SELECT tm.role FROM tenant_members tm WHERE tm.tenant_id = z.tenant_id AND CAST(tm.user_id AS varchar) = $2), \
-                    COALESCE(z.status, 'active'), CAST(z.tenant_id AS varchar) \
+                    COALESCE(z.status, 'active'), CAST(z.tenant_id AS varchar), z.zone_type \
              FROM zones z WHERE CAST(z.id AS varchar) = $1",
             &[&zone_id, &tok.claims.sub],
         )
@@ -384,6 +385,7 @@ async fn zone_access_at(
             let tenant_member: Option<String> = r.try_get(3).unwrap_or(None);
             let status: String = r.try_get(4).unwrap_or_else(|_| "active".to_string());
             let tenant_id: Option<String> = r.try_get(5).unwrap_or(None);
+            let secondary = r.get::<_, &str>(6) == "secondary";
             let rank = |x: &str| match x {
                 "owner" => 3,
                 "editor" => 2,
@@ -414,6 +416,10 @@ async fn zone_access_at(
                 }
             };
             if granted >= need {
+                if secondary && need == Level::Write {
+                    return Err(HttpResponse::Conflict()
+                        .json(serde_json::json!({"error":"secondary_records_are_transferred"})));
+                }
                 // Archived zones are read-only for everyone except admins. The
                 // owner may still delete or restore the zone (Level::Owner).
                 if status == "archived" && need == Level::Write {
@@ -427,6 +433,7 @@ async fn zone_access_at(
                     tenant_id,
                     role: role.to_string(),
                     status,
+                    secondary,
                 })
             } else {
                 Err(HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied", "details": "insufficient permission on this zone"})))
@@ -1163,7 +1170,8 @@ async fn migrate_db(client: &Pool) -> Result<(), tokio_postgres::Error> {
     // Ensure existing installations get the new column
     if let Err(e) = client
         .batch_execute(
-            "ALTER TABLE zones ADD COLUMN IF NOT EXISTS geodns_enabled BOOLEAN DEFAULT true;",
+            "ALTER TABLE zones ADD COLUMN IF NOT EXISTS secondary_masters TEXT[] NOT NULL DEFAULT '{}';
+        ALTER TABLE zones ADD COLUMN IF NOT EXISTS geodns_enabled BOOLEAN DEFAULT true;",
         )
         .await
     {
@@ -4380,7 +4388,7 @@ async fn set_agent_zones(
     if !ids.is_empty() {
         let found = match c
             .query(
-                "SELECT CAST(id AS varchar) FROM zones WHERE CAST(id AS varchar) = ANY($1::text[])",
+                "SELECT zone_type FROM zones WHERE CAST(id AS varchar) = ANY($1::text[])",
                 &[&ids],
             )
             .await
@@ -4397,6 +4405,14 @@ async fn set_agent_zones(
             rollback_transaction(c).await;
             return HttpResponse::NotFound()
                 .json(serde_json::json!({"error": "one or more zones were not found"}));
+        }
+        if found
+            .iter()
+            .any(|zone| zone.get::<_, &str>(0) == "secondary")
+        {
+            rollback_transaction(c).await;
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({"error":"secondary_zones_require_direct_axfr"}));
         }
     }
     if let Err(e) = c
@@ -4884,6 +4900,7 @@ struct CreateZoneReq {
     template_id: Option<String>,
     #[serde(default)]
     template_variables: HashMap<String, String>,
+    secondary_masters: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -5238,6 +5255,30 @@ async fn list_zones(
     }
 }
 
+fn validate_secondary_masters(values: &[String]) -> Result<Vec<String>, HttpResponse> {
+    let bad = || {
+        HttpResponse::BadRequest().json(serde_json::json!({"error":"invalid_secondary_masters"}))
+    };
+    if values.is_empty() || values.len() > 8 {
+        return Err(bad());
+    }
+    let mut seen = std::collections::HashSet::new();
+    values
+        .iter()
+        .map(|value| {
+            let address: std::net::SocketAddr = value.trim().parse().map_err(|_| bad())?;
+            if address.port() == 0
+                || address.ip().is_unspecified()
+                || address.ip().is_multicast()
+                || !seen.insert(address)
+            {
+                return Err(bad());
+            }
+            Ok(address.to_string())
+        })
+        .collect()
+}
+
 async fn create_zone(
     body: web::Json<CreateZoneReq>,
     data: web::Data<AppState>,
@@ -5260,6 +5301,23 @@ async fn create_zone(
         Ok(d) => d,
         Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({"error": e.message})),
     };
+    let masters = match body.secondary_masters.as_deref() {
+        Some(_) if tok.claims.role != "admin" => {
+            return HttpResponse::Forbidden()
+                .json(serde_json::json!({"error":"secondary_provisioning_requires_admin"}));
+        }
+        Some(_) if body.template_id.is_some() || body.geodns_enabled == Some(true) => {
+            return HttpResponse::BadRequest()
+                .json(serde_json::json!({"error":"secondary_records_are_transferred"}));
+        }
+        Some(values) => match validate_secondary_masters(values) {
+            Ok(masters) => masters,
+            Err(response) => return response,
+        },
+        None => Vec::new(),
+    };
+    let secondary = !masters.is_empty();
+    let zone_type = if secondary { "secondary" } else { "primary" };
     let template_records = match render_zone_template(
         body.template_id.as_deref(),
         &domain,
@@ -5272,7 +5330,7 @@ async fn create_zone(
     let zone_id = Uuid::new_v4();
     let zone_id_str = zone_id.to_string();
     let owner_uuid_str = &tok.claims.sub;
-    let geodns_enabled = body.geodns_enabled.unwrap_or(true);
+    let geodns_enabled = !secondary && body.geodns_enabled.unwrap_or(true);
 
     // Ensure owner_uuid_str is a valid UUID
     if let Err(e) = Uuid::parse_str(owner_uuid_str) {
@@ -5410,8 +5468,8 @@ async fn create_zone(
         }
     }
     if let Err(e) = c.execute(
-        "INSERT INTO zones (id, domain, owner, geodns_enabled, status, verify_token, tenant_id) VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6, $7::text::uuid)",
-        &[&zone_id_str, &domain, &owner_uuid_str, &geodns_enabled, &zone_status, &verify_token, &zone_tenant]
+        "INSERT INTO zones (id, domain, owner, geodns_enabled, status, verify_token, tenant_id, zone_type, secondary_masters) VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6, $7::text::uuid, $8, $9)",
+        &[&zone_id_str, &domain, &owner_uuid_str, &geodns_enabled, &zone_status, &verify_token, &zone_tenant, &zone_type, &masters]
     ).await {
         rollback_transaction(c).await;
         // e.to_string() only shows the top-level "db error"; the actual
@@ -5427,7 +5485,7 @@ async fn create_zone(
     }
 
     let assigned_nameservers = ns_values;
-    if !assigned_nameservers.is_empty() {
+    if !secondary && !assigned_nameservers.is_empty() {
         let ids: Vec<String> = assigned_nameservers
             .iter()
             .map(|_| Uuid::new_v4().to_string())
@@ -5467,13 +5525,15 @@ async fn create_zone(
         "{} hostmaster.{}. {} 3600 3600 604800 3600",
         mname, domain, serial
     );
-    if let Err(e) = c.execute(
+    if !secondary {
+        if let Err(e) = c.execute(
         "INSERT INTO records (id, zone_id, name, record_type, value, ttl) VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6)",
         &[&soa_id, &zone_id_str, &"@", &"SOA", &soa_value, &3600]
     ).await {
         rollback_transaction(c).await;
         warn!("Failed to add default SOA record: {}", full_error_string(&e));
         return HttpResponse::InternalServerError().json(serde_json::json!({"error": "failed to create zone"}));
+    }
     }
     if !template_records.is_empty() {
         let ids: Vec<String> = template_records
@@ -5529,7 +5589,7 @@ async fn create_zone(
         "zone",
         Some(zone_id_str.clone()),
         &req,
-        serde_json::json!({"domain": domain, "template_id": body.template_id}),
+        serde_json::json!({"domain": domain, "template_id": body.template_id, "zone_type":zone_type}),
     )
     .await;
     let revision_snapshot_ok =
@@ -5539,6 +5599,8 @@ async fn create_zone(
         "id": zone_id_str,
         "domain": domain,
         "status": zone_status,
+        "zone_type": zone_type,
+        "secondary_pending_transfer": secondary,
         "template_id": body.template_id,
         "template_record_count": template_records.len(),
         "revision_snapshot": if revision_snapshot_ok { "saved" } else { "failed" },
@@ -6612,6 +6674,8 @@ async fn get_zone(
             struct ZoneWithNameservers {
                 #[serde(flatten)]
                 zone: ZoneWithOwner,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                secondary: Option<serde_json::Value>,
                 nameservers: Vec<String>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 verification: Option<serde_json::Value>,
@@ -6629,7 +6693,36 @@ async fn get_zone(
                 }
             } else { None };
 
-            HttpResponse::Ok().json(ApiResponse { success: true, data: Some(ZoneWithNameservers { zone, nameservers, verification }), error: None })
+            let secondary = if access.secondary {
+                let peers = match data.db.query_one(
+                    "SELECT secondary_masters FROM zones WHERE id=$1::text::uuid",
+                    &[&zone_id],
+                ).await {
+                    Ok(row) => row.get::<_, Vec<String>>(0),
+                    Err(error) => {
+                        warn!("secondary details query failed: {}", full_error_string(&error));
+                        return HttpResponse::InternalServerError().json(serde_json::json!({"error":"database error"}));
+                    }
+                };
+                let file = std::path::Path::new(data.dns_manager.zone_dir())
+                    .join(zone_file_generator::secondary_zone_filename(&zone_id));
+                let snapshot = zone_file_generator::secondary_transfer_snapshot(&file).await;
+                let replica_observations = if access.role == "admin" {
+                    zone_file_generator::secondary_replica_observations(&file).await
+                } else {
+                    Vec::new()
+                };
+                Some(serde_json::json!({
+                    "masters": (access.role == "admin").then_some(peers),
+                    "has_transfer": snapshot.is_some(),
+                    "serial": snapshot.map(|(serial, _)| serial),
+                    "last_installed_at": snapshot.map(|(_, received_at)| received_at),
+                    "replica_observations": replica_observations,
+                }))
+            } else {
+                None
+            };
+            HttpResponse::Ok().json(ApiResponse { success: true, data: Some(ZoneWithNameservers { zone, nameservers, verification, secondary }), error: None })
         }
         Err(e) if e.as_db_error().is_none() => HttpResponse::NotFound().json(ErrorResponse { error: "zone not found".to_string(), details: None }),
         Err(e) => {
@@ -6648,6 +6741,7 @@ struct UpdateZoneReq {
     /// use the EDNS Client Subnet of a query (when present) for geo decisions
     #[serde(default)]
     ecs_enabled: Option<bool>,
+    secondary_masters: Option<Vec<String>>,
 }
 
 async fn update_zone(
@@ -6672,6 +6766,75 @@ async fn update_zone(
         Ok(a) => a,
         Err(resp) => return resp,
     };
+
+    if access.secondary || body.secondary_masters.is_some() {
+        if tok.claims.role != "admin" {
+            return HttpResponse::Forbidden()
+                .json(serde_json::json!({"error":"secondary_provisioning_requires_admin"}));
+        }
+        let Some(masters) = body.secondary_masters.as_deref().filter(|_| {
+            access.secondary
+                && body.domain.is_none()
+                && body.zone_type.is_none()
+                && body.geodns_enabled.is_none()
+                && body.ecs_enabled.is_none()
+        }) else {
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({"error":"only_secondary_masters_can_be_updated"}));
+        };
+        let masters = match validate_secondary_masters(masters) {
+            Ok(masters) => masters,
+            Err(response) => return response,
+        };
+        let domain = &access.domain;
+        let id = &zone_id;
+        let saved_masters = &masters;
+        let saved = db.run_transaction(3, |client| async move {
+            let count = client.execute(
+                "UPDATE zones SET secondary_masters=$2, updated_at=now()
+                 WHERE id=$1::text::uuid AND zone_type='secondary'",
+                &[id, saved_masters],
+            ).await?;
+            if count > 0 {
+                client.execute(
+                    "INSERT INTO publication_outbox (zone_domain,last_error) VALUES ($1,'secondary primary change pending')
+                     ON CONFLICT (zone_domain) DO UPDATE SET status='pending', attempts=0,
+                     next_attempt=now(), updated_at=clock_timestamp(), last_error=EXCLUDED.last_error",
+                    &[domain],
+                ).await?;
+            }
+            Ok(count > 0)
+        }).await;
+        match saved {
+            Ok(true) => {}
+            Ok(false) => {
+                return HttpResponse::NotFound()
+                    .json(serde_json::json!({"error":"secondary_zone_not_found"}));
+            }
+            Err(error) => {
+                warn!(
+                    "secondary primary endpoint update failed: {}",
+                    full_error_string(&error)
+                );
+                return HttpResponse::InternalServerError()
+                    .json(serde_json::json!({"error":"database error"}));
+            }
+        }
+        let publication_pending = publish(&data.dns_manager, db, Some(domain)).await.is_err();
+        audit(
+            db,
+            Some(&tok.claims.sub),
+            "update_secondary_masters",
+            "zone",
+            Some(zone_id),
+            &req,
+            serde_json::json!({"master_count":masters.len()}),
+        )
+        .await;
+        return HttpResponse::Accepted().json(serde_json::json!({
+            "secondary_masters": masters, "publication_pending": publication_pending
+        }));
+    }
 
     let new_domain = match &body.domain {
         Some(d) => match normalize_zone_domain(d) {
@@ -6920,14 +7083,22 @@ async fn export_zone(
         Err(resp) => return resp,
     };
 
-    let zone_file_name = format!(
-        "zone.{}",
-        access.domain.trim_end_matches('.').to_ascii_lowercase()
-    );
+    let zone_file_name = if access.secondary {
+        zone_file_generator::secondary_zone_filename(&zone_id)
+    } else {
+        format!(
+            "zone.{}",
+            access.domain.trim_end_matches('.').to_ascii_lowercase()
+        )
+    };
     let zone_path = std::path::Path::new(&data.dns_manager.zone_dir()).join(&zone_file_name);
 
     match tokio::fs::read_to_string(&zone_path).await {
         Ok(content) => HttpResponse::Ok().content_type("text/plain").body(content),
+        Err(_) if access.secondary => HttpResponse::NotFound().json(ErrorResponse {
+            error: "secondary transfer file unavailable".into(),
+            details: None,
+        }),
         Err(_) => HttpResponse::NotFound().json(ErrorResponse {
             error: "zone file not found on disk. Regenerate with /api/v1/dns/generate first."
                 .to_string(),

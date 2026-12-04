@@ -1757,3 +1757,95 @@ async fn test_deny_allow_networks_toml_startup() {
     // ipv6 should be refused
     query_a_refused(&mut client).await;
 }
+
+#[tokio::test]
+async fn secondary_can_be_added_and_removed_by_live_config_reload() {
+    let origin = "$ORIGIN dynamic-secondary.test.\n@ 30 IN SOA ns.dynamic-secondary.test. hostmaster.dynamic-secondary.test. 1 1 1 8 1\n@ 30 IN NS ns.dynamic-secondary.test.\nns 30 IN A 192.0.2.3\nwww 30 IN A 192.0.2.8\n";
+    let primary_config = r#"
+listen_addrs_ipv4 = ["127.0.0.1"]
+[[zones]]
+zone = "dynamic-secondary.test"
+zone_type = "Primary"
+axfr_policy = "AllowAll"
+file = "primary.zone"
+"#;
+    let primary = TestServer::start_temporary(primary_config, &[("primary.zone", origin)]);
+    let landing = "$ORIGIN retained.test.\n@ 30 IN SOA ns.retained.test. hostmaster.retained.test. 1 1 1 8 1\n@ 30 IN NS ns.retained.test.\nns 30 IN A 192.0.2.4\n";
+    let initial = r#"
+listen_addrs_ipv4 = ["127.0.0.1"]
+[[zones]]
+zone = "retained.test"
+zone_type = "Primary"
+file = "retained.zone"
+"#;
+    let secondary =
+        TestServer::start_temporary_with_zone_writes(initial, &[("retained.zone", landing)]);
+    let port = secondary.ports.get_v4(Protocol::Udp).unwrap();
+    let stream = UdpClientStream::builder(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        TokioRuntimeProvider::new(),
+    )
+    .build();
+    let (mut client, background) = Client::<TokioRuntimeProvider>::from_sender(stream);
+    tokio::spawn(background);
+    let primary_port = primary.ports.get_v4(Protocol::Tcp).unwrap();
+    let added = format!(
+        r#"{initial}
+[[zones]]
+zone = "dynamic-secondary.test"
+zone_type = "Secondary"
+file = "incoming.zone"
+[[zones.masters]]
+address = "127.0.0.1:{primary_port}"
+"#
+    );
+    let target = Name::from_str("www.dynamic-secondary.test.").unwrap();
+    secondary.write_temporary_file("named.toml", &added);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let response = query_message(&mut client, target.clone(), RecordType::A)
+            .await
+            .unwrap();
+        if response
+            .answers()
+            .iter()
+            .any(|rr| matches!(rr.data(), RData::A(addr) if *addr == A::new(192, 0, 2, 8)))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "new secondary was never transferred"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    secondary.write_temporary_file("named.toml", initial);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let response = query_message(&mut client, target.clone(), RecordType::A)
+            .await
+            .unwrap();
+        if response.response_code() == ResponseCode::Refused {
+            assert!(response.answers().is_empty());
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "removed secondary still served"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let retained = query_message(
+        &mut client,
+        Name::from_str("retained.test.").unwrap(),
+        RecordType::SOA,
+    )
+    .await
+    .unwrap();
+    assert!(
+        retained
+            .answers()
+            .iter()
+            .any(|rr| matches!(rr.data(), RData::SOA(_)))
+    );
+}

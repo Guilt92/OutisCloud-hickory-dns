@@ -426,6 +426,7 @@ pub struct TomlConfigBuilder {
 struct TomlZone {
     zone: String,
     zone_type: String,
+    masters: Vec<String>,
     zone_path: String,
     axfr_policy: String,
     axfr_allowed_peers: Vec<String>,
@@ -510,6 +511,20 @@ impl TomlConfigBuilder {
     }
 
     /// Adds a zone to the configuration.
+    pub fn add_secondary(
+        &mut self,
+        zone: String,
+        file: String,
+        masters: Vec<String>,
+    ) -> Result<()> {
+        self.add_zone(zone, file, false, Vec::new())?;
+        if let Some(zone) = self.zones.last_mut() {
+            zone.zone_type = "Secondary".into();
+            zone.masters = masters;
+        }
+        Ok(())
+    }
+
     pub fn add_zone(
         &mut self,
         zone: String,
@@ -556,6 +571,7 @@ impl TomlConfigBuilder {
         self.zones.push(TomlZone {
             zone,
             zone_type: "Primary".to_string(),
+            masters: Vec::new(),
             zone_path,
             axfr_policy: "Deny".to_string(),
             axfr_allowed_peers: Vec::new(),
@@ -718,6 +734,10 @@ impl TomlConfigBuilder {
                 result.push_str("]\n\n");
             }
 
+            for master in &zone.masters {
+                result.push_str("[[zones.masters]]\n");
+                result.push_str(&format!("address = \"{}\"\n", toml_escape(master)));
+            }
             result.push_str("[[zones.stores]]\n");
             result.push_str("type = \"file\"\n");
             result.push_str(&format!(

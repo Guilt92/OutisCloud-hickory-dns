@@ -10297,3 +10297,72 @@ async fn scheduled_dnssec_retirement_requires_fresh_authenticated_observations()
     responder.abort();
     env.cleanup().await;
 }
+
+#[actix_web::test]
+async fn secondary_control_plane_publishes_endpoints_and_guards_record_edits() {
+    let Some(env) = setup().await else { return };
+    let app = app!(env);
+    let token = env.token(&env.admin, "admin");
+    let (status, body, raw) = call!(
+        app,
+        post,
+        "/api/v1/zones",
+        Some(&token),
+        j(
+            serde_json::json!({"domain":"managed-secondary.example","secondary_masters":["192.0.2.10:5353"]})
+        )
+    );
+    assert_eq!(status, 201, "{raw}");
+    assert_eq!(body["zone_type"], "secondary");
+    assert_eq!(body["secondary_pending_transfer"], true);
+    let id = body["id"].as_str().unwrap();
+    let config_file = env.dir.path().join("named.toml");
+    let config = std::fs::read_to_string(&config_file).unwrap();
+    assert!(config.contains("zone_type = \"Secondary\""), "{config}");
+    assert!(config.contains("address = \"192.0.2.10:5353\""), "{config}");
+    let transfer_file = env
+        .dir
+        .path()
+        .join(zone_file_generator::secondary_zone_filename(id));
+    assert!(!transfer_file.exists());
+    let (status, body, raw) = call!(app, get, &format!("/api/v1/zones/{id}"), Some(&token), None);
+    assert_eq!(status, 200, "{raw}");
+    assert_eq!(body["data"]["secondary"]["has_transfer"], false);
+    assert_eq!(body["data"]["secondary"]["masters"][0], "192.0.2.10:5353");
+    let (status, _, raw) = call!(
+        app,
+        post,
+        &format!("/api/v1/zones/{id}/records"),
+        Some(&token),
+        j(serde_json::json!({"name":"www","record_type":"A","value":"192.0.2.11","ttl":300}))
+    );
+    assert_eq!(status, 409, "{raw}");
+    let (status, _, raw) = call!(
+        app,
+        put,
+        &format!("/api/v1/zones/{id}"),
+        Some(&token),
+        j(serde_json::json!({"secondary_masters":["192.0.2.20:53","[2001:db8::20]:53"]}))
+    );
+    assert_eq!(status, 202, "{raw}");
+    let config = std::fs::read_to_string(&config_file).unwrap();
+    assert!(
+        config.contains("address = \"[2001:db8::20]:53\""),
+        "{config}"
+    );
+    assert!(!config.contains("192.0.2.10:5353"), "{config}");
+    let (status, _, raw) = call!(
+        app,
+        delete,
+        &format!("/api/v1/zones/{id}"),
+        Some(&token),
+        None
+    );
+    assert!(matches!(status, 200 | 204), "{raw}");
+    assert!(
+        !std::fs::read_to_string(&config_file)
+            .unwrap()
+            .contains("managed-secondary.example")
+    );
+    env.cleanup().await;
+}

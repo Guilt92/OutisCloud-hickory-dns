@@ -1,0 +1,1 @@
+ALTER TABLE zones ADD COLUMN IF NOT EXISTS secondary_masters TEXT[] NOT NULL DEFAULT '{}';

@@ -569,7 +569,7 @@ pub(crate) struct ServerZoneConfig {
 }
 
 /// A secondary authoritative server that should be notified after a primary update.
-#[derive(Clone, Deserialize, Debug)]
+#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NotifyPeerConfig {
     /// Destination IP and DNS port.
@@ -580,7 +580,7 @@ pub(crate) struct NotifyPeerConfig {
 }
 
 #[cfg(feature = "__dnssec")]
-#[derive(Clone, Deserialize, Debug)]
+#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NotifyTsigConfig {
     /// Name known to the secondary.

@@ -90,6 +90,7 @@ use crate::metrics::ConfigMetrics;
 
 #[cfg(feature = "prometheus-metrics")]
 mod prometheus_server;
+mod secondary_status;
 #[cfg(feature = "prometheus-metrics")]
 use prometheus_server::PrometheusServer;
 #[cfg(feature = "prometheus-metrics")]
@@ -458,17 +459,12 @@ impl DnsServer {
                         Err(error) => errors.push(error),
                     }
                 }
-                if !refreshed && !has_valid_last_known_good {
-                    return Err(format!(
-                        "secondary zone {zone_name} has no initial transfer; {}",
-                        errors.join("; ")
-                    ));
-                }
                 if !refreshed {
                     warn!(
                         %zone_name,
                         errors = %errors.join("; "),
-                        "secondary initial AXFR failed; serving validated last-known-good zone"
+                        has_valid_last_known_good,
+                        "secondary initial AXFR failed; refresh will retry"
                     );
                 }
                 let timers = secondary_soa_timers(&zone_name, &zone_dir.join(&secondary_file));
@@ -479,6 +475,9 @@ impl DnsServer {
                     timers,
                     refreshed,
                 ));
+                if !refreshed && !has_valid_last_known_good {
+                    continue;
+                }
             }
 
             #[cfg(feature = "metrics")]
@@ -529,25 +528,19 @@ impl DnsServer {
         }
         let handler = SwapHandler::new(catalog, rate_limit);
         handler.set_zone_fingerprints(zone_fingerprints);
+        let mut secondary_tasks = SecondaryTasks::default();
         for (zone, masters, file, timers, initial_refresh_succeeded) in secondary_schedules {
-            let zone_dir = zone_dir.clone();
-            let config_path = config_path.to_path_buf();
-            let reload_tx = reload_tx.clone();
-            let handler = handler.clone();
-            tokio::spawn(async move {
-                secondary_refresh_loop(
-                    zone,
-                    masters,
-                    file,
-                    timers,
-                    initial_refresh_succeeded,
-                    config_path,
-                    zone_dir,
-                    reload_tx,
-                    handler,
-                )
-                .await;
-            });
+            secondary_tasks.start(
+                zone,
+                masters,
+                file,
+                timers,
+                initial_refresh_succeeded,
+                config_path,
+                &zone_dir,
+                &reload_tx,
+                &handler,
+            );
         }
         let refresh_config_path = config_path.to_path_buf();
         let refresh_zone_dir = zone_dir.clone();
@@ -725,6 +718,7 @@ impl DnsServer {
         let cfg_watch_path = config_path.to_path_buf();
         let zone_watch_dir = zone_dir.clone();
         let geoip_path = std::env::var_os("GEOIP_DB_PATH").map(PathBuf::from);
+        let watch_reload_tx = reload_tx.clone();
         std::thread::spawn(move || {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut watcher: RecommendedWatcher =
@@ -763,6 +757,14 @@ impl DnsServer {
             for evt in rx {
                 let Ok(evt) = evt else { continue };
                 // only real content changes; ignore access events and temp files
+                if !evt.paths.is_empty()
+                    && evt
+                        .paths
+                        .iter()
+                        .all(|path| secondary_status::telemetry_path(path))
+                {
+                    continue;
+                }
                 let interesting = matches!(
                     evt.kind,
                     notify::EventKind::Create(_)
@@ -773,7 +775,7 @@ impl DnsServer {
                     !(n.ends_with(".tmp") || n.starts_with('.'))
                         && !p.components().any(|c| c.as_os_str() == ".orphaned")
                 });
-                if interesting && reload_tx.send(ReloadReason::Publication).is_err() {
+                if interesting && watch_reload_tx.send(ReloadReason::Publication).is_err() {
                     break;
                 }
             }
@@ -782,6 +784,7 @@ impl DnsServer {
             let handler = handler.clone();
             let token = server.shutdown_token().clone();
             let config_path = config_path.to_path_buf();
+            let secondary_reload_tx = reload_tx.clone();
             #[cfg(feature = "prometheus-metrics")]
             let reload_readiness = readiness.clone();
             tokio::spawn(async move {
@@ -799,6 +802,8 @@ impl DnsServer {
                         &nsid_final,
                         &handler,
                         resign,
+                        &mut secondary_tasks,
+                        &secondary_reload_tx,
                         &|| token.cancel(),
                     )
                     .await;
@@ -916,6 +921,61 @@ fn zone_fingerprint(path: &Path) -> Option<String> {
     Some(format!("{}:{}", metadata.len(), nanos))
 }
 
+type SecondaryTask = (PathBuf, Vec<NotifyPeerConfig>, tokio::task::JoinHandle<()>);
+
+#[derive(Default)]
+struct SecondaryTasks {
+    tasks: HashMap<hickory_server::proto::rr::LowerName, SecondaryTask>,
+}
+
+impl SecondaryTasks {
+    fn start(
+        &mut self,
+        zone: hickory_server::proto::rr::LowerName,
+        masters: Vec<NotifyPeerConfig>,
+        file: PathBuf,
+        timers: (StdDuration, StdDuration, StdDuration),
+        refreshed: bool,
+        config_path: &Path,
+        zone_dir: &Path,
+        reload_tx: &tokio::sync::mpsc::UnboundedSender<ReloadReason>,
+        handler: &SwapHandler,
+    ) {
+        let task = tokio::spawn(secondary_refresh_loop(
+            zone.clone(),
+            masters.clone(),
+            file.clone(),
+            timers,
+            refreshed,
+            config_path.to_owned(),
+            zone_dir.to_owned(),
+            reload_tx.clone(),
+            handler.clone(),
+        ));
+        if let Some((_, _, previous)) = self.tasks.insert(zone, (file, masters, task)) {
+            previous.abort();
+        }
+    }
+}
+
+impl Drop for SecondaryTasks {
+    fn drop(&mut self) {
+        for (_, _, task) in self.tasks.values() {
+            task.abort();
+        }
+    }
+}
+
+fn secondary_file(zone: &ZoneConfig, zone_dir: &Path) -> Option<PathBuf> {
+    let ZoneTypeConfig::Secondary(config) = &zone.zone_type_config else {
+        return None;
+    };
+    config.stores.iter().find_map(|store| match store {
+        ServerStoreConfig::File(file) => Some(zone_dir.join(&file.zone_path)),
+        _ => None,
+    })
+}
+
 /// Re-read the configuration and swap in a freshly built catalog. Any problem
 /// keeps the catalog that is currently serving: a bad publication must never
 /// take the server down.
@@ -926,6 +986,8 @@ async fn reload_zones(
     nsid: &Option<NSIDPayload>,
     handler: &SwapHandler,
     resign: bool,
+    secondary_tasks: &mut SecondaryTasks,
+    reload_tx: &tokio::sync::mpsc::UnboundedSender<ReloadReason>,
     restart: &(dyn Fn() + Send + Sync),
 ) -> bool {
     let mut config = match Config::read_config(config_path) {
@@ -943,12 +1005,13 @@ async fn reload_zones(
     let zone_dir = zonedir.clone().unwrap_or_else(|| config.directory.clone());
     let serving = handler.current_catalog();
     let mut catalog = Catalog::new();
-    catalog.clone_handlers_from(&serving);
+    catalog.copy_runtime_config_from(&serving);
     catalog.set_nsid(nsid.clone());
     let count = config.zones.len();
     let mut fingerprints = HashMap::new();
     let mut reused = 0usize;
     let mut notify_after_reload = Vec::new();
+    let mut secondary_after_reload = HashMap::new();
     for zone in config.zones {
         let zone_name = match zone.zone() {
             Ok(n) => n,
@@ -959,12 +1022,27 @@ async fn reload_zones(
         };
         let key = zone_name.to_string();
         let lower: hickory_server::proto::rr::LowerName = zone_name.clone().into();
+        if matches!(&zone.zone_type_config, ZoneTypeConfig::Secondary(_)) {
+            let Some(file) = secondary_file(&zone, &zone_dir) else {
+                error!(%zone_name, "secondary has no file-backed store");
+                return false;
+            };
+            if zone.masters().is_empty() {
+                error!(%zone_name, "secondary has no configured primary");
+                return false;
+            }
+            secondary_after_reload.insert(lower.clone(), (file.clone(), zone.masters().to_vec()));
+            if !file.exists() {
+                // A new secondary is published only after its refresh task installs a validated AXFR.
+                continue;
+            }
+        }
         let fingerprint = zone_config_fingerprint(&zone, &zone_dir);
 
         if !should_resign(&zone, resign)
             && fingerprint.is_some()
             && fingerprint == handler.zone_fingerprint(&key)
-            && serving.find(&lower).is_some()
+            && catalog.reuse_zone_from(&lower, &serving)
         {
             fingerprints.insert(key, fingerprint.expect("fingerprint checked"));
             reused += 1;
@@ -992,6 +1070,37 @@ async fn reload_zones(
     }
     handler.swap(catalog);
     handler.set_zone_fingerprints(fingerprints);
+    secondary_tasks.tasks.retain(|zone, (_, _, task)| {
+        if secondary_after_reload.contains_key(zone) {
+            true
+        } else {
+            task.abort();
+            handler.mark_zone_fresh(zone);
+            false
+        }
+    });
+    for (zone, (file, masters)) in secondary_after_reload {
+        if secondary_tasks.tasks.get(&zone).is_some_and(
+            |(previous_file, previous_masters, task)| {
+                previous_file == &file && previous_masters == &masters && !task.is_finished()
+            },
+        ) {
+            continue;
+        }
+        let timers = secondary_soa_timers(&zone.clone().into(), &file);
+        secondary_tasks.start(
+            zone,
+            masters,
+            file,
+            timers,
+            false,
+            config_path,
+            &zone_dir,
+            reload_tx,
+            handler,
+        );
+    }
+
     #[cfg(feature = "prometheus-metrics")]
     {
         describe_counter!(
@@ -1185,12 +1294,17 @@ async fn refresh_secondary(
         .ok_or_else(|| format!("secondary {requested_zone} has no file-backed zone store"))?;
     let destination = zone_dir.join(file);
 
+    let started = Instant::now();
     let mut last_error = String::from("AXFR failed without an error detail");
     for attempt in 0..3 {
         match fetch_zone_axfr(&master, requested_zone.clone().into(), zone_dir).await {
             Ok(records) => match atomically_install_axfr(&requested_zone, &destination, &records) {
                 Ok(changed) => {
                     info!(%requested_zone, %source, changed, "secondary AXFR from configured primary validated");
+                    if let Err(error) = secondary_status::record(&destination, started, Ok(changed))
+                    {
+                        tracing::debug!("secondary status write failed: {error}");
+                    }
                     return Ok(changed);
                 }
                 Err(error) => last_error = error,
@@ -1200,6 +1314,9 @@ async fn refresh_secondary(
         if attempt < 2 {
             retry_notify_delay(attempt).await;
         }
+    }
+    if let Err(error) = secondary_status::record(&destination, started, Err(&last_error)) {
+        tracing::debug!("secondary status write failed: {error}");
     }
     Err(format!(
         "AXFR refresh for {requested_zone} failed after three attempts: {last_error}"
@@ -1261,8 +1378,10 @@ async fn secondary_refresh_loop(
     }
     let mut delay = if initial_refresh_succeeded {
         refresh
-    } else {
+    } else if file.exists() {
         retry
+    } else {
+        StdDuration::ZERO
     };
     loop {
         let until_expiry = expire.saturating_sub(last_success.elapsed());
@@ -1377,6 +1496,16 @@ async fn fetch_zone_axfr(
     result
 }
 
+fn axfr_content_without_signatures<'a>(sets: impl Iterator<Item = &'a RecordSet>) -> Vec<Record> {
+    let mut records: Vec<_> = sets
+        .filter(|set| set.record_type() != RecordType::RRSIG)
+        .flat_map(RecordSet::records_without_rrsigs)
+        .cloned()
+        .collect();
+    records.sort();
+    records
+}
+
 fn atomically_install_axfr(
     zone: &Name,
     destination: &Path,
@@ -1435,32 +1564,40 @@ fn atomically_install_axfr(
     let _install = INSTALL
         .lock()
         .map_err(|_| "AXFR installation lock poisoned")?;
-    let old_soa = fs::read_to_string(destination)
+    let old_records = fs::read_to_string(destination)
         .ok()
         .and_then(|old| ZoneParser::new(old, None, Some(zone.clone())).parse().ok())
-        .and_then(|(_, records)| {
-            records.into_iter().find_map(|(_, rrset)| {
-                if rrset.record_type() == RecordType::SOA {
-                    rrset.into_iter().find_map(|record| match record.data() {
-                        RData::SOA(soa) => Some(soa.clone()),
-                        _ => None,
-                    })
-                } else {
-                    None
-                }
-            })
+        .map(|(_, records)| records);
+    if let Some(old_records) = old_records {
+        let old_soa = old_records.values().find_map(|rrset| {
+            rrset
+                .records_without_rrsigs()
+                .find_map(|record| match record.data() {
+                    RData::SOA(soa) if record.name() == zone => Some(soa),
+                    _ => None,
+                })
         });
-    if let Some(old) = old_soa {
-        let serial = first_soa.serial();
-        let delta = serial.wrapping_sub(old.serial());
-        if serial == old.serial() {
-            return Ok(false);
-        }
-        if delta >= (1 << 31) {
-            return Err(format!(
-                "AXFR serial {serial} is older than or incomparable with installed serial {}",
-                old.serial(),
-            ));
+        if let Some(old) = old_soa {
+            let serial = first_soa.serial();
+            let delta = serial.wrapping_sub(old.serial());
+            if delta == 0 {
+                let sent = axfr_content_without_signatures(parsed.values());
+                let installed = axfr_content_without_signatures(old_records.values());
+                if sent.len() != installed.len()
+                    || !sent.iter().zip(&installed).all(|(a, b)| a.cmp(b).is_eq())
+                {
+                    return Err(format!(
+                        "AXFR changed records without advancing SOA serial {serial}"
+                    ));
+                }
+                return Ok(false);
+            }
+            if delta >= (1 << 31) {
+                return Err(format!(
+                    "AXFR serial {serial} is older than or incomparable with installed serial {}",
+                    old.serial(),
+                ));
+            }
         }
     }
 
@@ -2037,9 +2174,8 @@ stores = {{ type = "file", zone_path = "example.zone" }}
         assert!(atomically_install_axfr(&zone, &path, &transfer_records(2, "192.0.2.2")).unwrap());
         let last_known_good = fs::read(&path).unwrap();
 
-        assert!(
-            !atomically_install_axfr(&zone, &path, &transfer_records(2, "192.0.2.99")).unwrap()
-        );
+        assert!(!atomically_install_axfr(&zone, &path, &transfer_records(2, "192.0.2.2")).unwrap());
+        assert!(atomically_install_axfr(&zone, &path, &transfer_records(2, "192.0.2.99")).is_err());
         assert!(atomically_install_axfr(&zone, &path, &transfer_records(1, "192.0.2.1")).is_err());
         assert!(
             atomically_install_axfr(&zone, &path, &transfer_records(2 + (1 << 31), "192.0.2.3"))

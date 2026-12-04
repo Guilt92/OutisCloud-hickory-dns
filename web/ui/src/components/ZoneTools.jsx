@@ -7,7 +7,7 @@ import { useConfirm } from './ui'
 // Sharing, history/rollback and domain verification for one zone.
 export default function ZoneTools({ zone, onClose, onChanged }) {
   const askConfirm = useConfirm()
-  const [tab, setTab] = React.useState('sharing')
+  const [tab, setTab] = React.useState(zone.zone_type === 'secondary' ? 'secondary' : 'sharing')
   const [members, setMembers] = React.useState([])
   const [revisions, setRevisions] = React.useState([])
   const [username, setUsername] = React.useState('')
@@ -80,7 +80,7 @@ export default function ZoneTools({ zone, onClose, onChanged }) {
     setBusy(false)
   }
 
-  const tabs = [['sharing', 'Sharing'], ['history', 'History'], ['lifecycle', 'Lifecycle'], ['dnssec', 'DNSSEC'], ...(zone.status === 'pending' ? [['verify', 'Verification']] : [])]
+  const tabs = [['sharing', 'Sharing'], ['history', 'History'], ['lifecycle', 'Lifecycle'], zone.zone_type === 'secondary' ? ['secondary', 'Transfers'] : ['dnssec', 'DNSSEC'], ...(zone.status === 'pending' ? [['verify', 'Verification']] : [])]
   return (
     <Modal open={true} onClose={onClose} title={`Manage ${zone.domain}`}>
       <div className="flex gap-2 mb-4">
@@ -142,6 +142,7 @@ export default function ZoneTools({ zone, onClose, onChanged }) {
         </div>
       )}
 
+      {tab === 'secondary' && <SecondaryTab zone={zone} />}
       {tab === 'dnssec' && <DnssecTab zone={zone} canManage={owner} onChanged={onChanged} />}
 
       {tab === 'history' && (
@@ -191,5 +192,67 @@ export default function ZoneTools({ zone, onClose, onChanged }) {
         </div>
       )}
     </Modal>
+  )
+}
+
+function SecondaryTab({ zone }) {
+  const [detail, setDetail] = React.useState(null)
+  const [masters, setMasters] = React.useState('')
+  const [message, setMessage] = React.useState(null)
+  const [busy, setBusy] = React.useState(false)
+  const editable = zone.access === 'admin'
+  const load = React.useCallback(async () => {
+    try {
+      const response = await api.get(`/api/v1/zones/${zone.id}`)
+      const next = response.data?.data?.secondary
+      if (!next) throw new Error('Secondary details unavailable')
+      setDetail(next)
+      setMasters((next.masters || []).join('\n'))
+    } catch (error) {
+      setMessage({ error: true, text: error.response?.data?.error || error.message })
+    }
+  }, [zone.id])
+  React.useEffect(() => { load() }, [load])
+
+  const save = async (event) => {
+    event.preventDefault()
+    if (busy) return
+    setBusy(true)
+    try {
+      const response = await api.put(`/api/v1/zones/${zone.id}`, {
+        secondary_masters: masters.split(/[,\s]+/).filter(Boolean),
+      })
+      setMessage({ text: response.data.publication_pending ? 'Endpoints saved. Publication is queued.' : 'Endpoints saved.' })
+      await load()
+    } catch (error) {
+      setMessage({ error: true, text: error.response?.data?.error || error.message })
+    } finally { setBusy(false) }
+  }
+  return (
+    <form className="space-y-3" onSubmit={save}>
+      {message && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
+      {detail && <p className="text-sm">{detail.has_transfer ? 'A transferred zone file is present.' : 'Waiting for the first successful transfer.'}</p>}
+      {detail?.last_installed_at && <p className="text-sm">SOA serial {detail.serial} · Installed {new Date(detail.last_installed_at).toLocaleString()}</p>}
+      {detail?.replica_observations?.length > 0 && (
+        <ul className="space-y-1 text-sm">
+          {detail.replica_observations.map((observation) => (
+            <li key={observation.replica}>
+              {observation.replica} · {observation.outcome} · {new Date(observation.attempted_at * 1000).toLocaleString()}
+              {observation.error && <p className="text-danger-600">{observation.error}</p>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {editable && detail && (
+        <label className="block text-sm">
+          Primary endpoints
+          <textarea className="input mt-1" rows={3} value={masters} required onChange={(event) => setMasters(event.target.value)} />
+        </label>
+      )}
+      <div className="flex items-center gap-2">
+        {editable && detail && <button className="btn-primary" type="submit" disabled={busy}>Save endpoints</button>}
+        <button className="btn-ghost" type="button" disabled={busy} onClick={load}>Refresh transfer status</button>
+      </div>
+    </form>
   )
 }

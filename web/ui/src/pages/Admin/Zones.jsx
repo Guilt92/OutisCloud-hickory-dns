@@ -31,6 +31,8 @@ export default function Zones(){
     { domain: '' },
     (vals) => ({ domain: validators.domain(vals.domain) })
   )
+  const [secondary, setSecondary] = React.useState(false)
+  const [secondaryMasters, setSecondaryMasters] = React.useState('')
   const [geodnsEnabled, setGeodnsEnabled] = React.useState(false)
   const [templates, setTemplates] = React.useState([])
   const [templateId, setTemplateId] = React.useState('')
@@ -93,16 +95,19 @@ export default function Zones(){
       const domain = values.domain.trim().endsWith('.') ? values.domain.trim() : values.domain.trim() + '.'
       const response = await api.post('/api/v1/zones', {
         domain,
-        geodns_enabled: geodnsEnabled,
-        ...(templateId ? { template_id: templateId, template_variables: templateVariables } : {}),
+        geodns_enabled: !secondary && geodnsEnabled,
+        ...(secondary ? { secondary_masters: secondaryMasters.split(/[,\s]+/).filter(Boolean) }
+          : templateId ? { template_id: templateId, template_variables: templateVariables } : {}),
       })
       setFieldValue('domain', '')
+      setSecondary(false)
+      setSecondaryMasters('')
       setGeodnsEnabled(false)
       setTemplateId('')
       setTemplateVariables({})
       load()
       const nsList = response.data?.nameservers
-      notify?.success(nsList?.length ? `Zone ${domain} created! Nameservers: ${nsList.join(', ')}` : `Zone ${domain} created`)
+      notify?.success(secondary ? `Secondary zone ${domain} configured. Waiting for the first transfer.` : nsList?.length ? `Zone ${domain} created! Nameservers: ${nsList.join(', ')}` : `Zone ${domain} created`)
     } catch (err) {
       notify?.error(apiErrorMessage(err, 'Error creating zone'))
     } finally {
@@ -232,6 +237,20 @@ export default function Zones(){
                   />
                 </FormField>
               </div>
+              {user?.role === 'admin' && (
+                <label className="label">
+                  Zone type
+                  <select className="input" value={secondary ? 'secondary' : 'primary'} onChange={(event) => setSecondary(event.target.value === 'secondary')}>
+                    <option value="primary">Primary</option>
+                    <option value="secondary">Secondary</option>
+                  </select>
+                </label>
+              )}
+              {secondary ? (
+                <FormField label="Primary endpoints" htmlFor="create-secondary-masters">
+                  <input id="create-secondary-masters" className="input" placeholder="192.0.2.10:53" value={secondaryMasters} required onChange={(event) => setSecondaryMasters(event.target.value)} />
+                </FormField>
+              ) : <>
               <div className="flex items-center gap-3 pb-0.5">
                 <label className="flex items-center gap-2 text-sm text-ink/80 cursor-pointer select-none">
                   <input
@@ -271,6 +290,7 @@ export default function Zones(){
                   </FormField>
                 </div>
               ))}
+              </>}
               <div className="flex flex-wrap items-center gap-2 pb-0.5">
                 <button
                   type="submit"
@@ -405,7 +425,7 @@ export default function Zones(){
                       </td>
                       <td>
                         <button
-                          disabled={!canWrite || z.access === 'viewer'}
+                          disabled={z.zone_type === 'secondary' || !canWrite || z.access === 'viewer'}
                           onClick={() => toggleZoneGeo(z)}
                           className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
                             z.geodns_enabled
@@ -435,22 +455,22 @@ export default function Zones(){
                       </td>
                       <td className="text-right">
                         <div className="flex items-center justify-end gap-1">
-                          <Link
+                          {z.zone_type !== 'secondary' && <Link
                             to={`${user?.role === 'admin' ? '/admin' : '/user'}/zones/${z.id}/records`}
                             className="btn-sm btn-ghost"
                           >
                             Records
-                          </Link>
-                          {(z.access === 'admin' || z.access === 'owner') && canWrite && (
+                          </Link>}
+                          {z.zone_type !== 'secondary' && (z.access === 'admin' || z.access === 'owner') && canWrite && (
                             <button onClick={() => startClone(z)} aria-label={`Clone ${z.domain}`} className="btn-sm btn-ghost"><Copy className="w-3.5 h-3.5" /></button>
                           )}
                           <button onClick={() => setToolsZone(z)} aria-label={`Manage ${z.domain}`} className="btn-sm btn-ghost">Manage</button>
                           {user?.role === 'admin' && <button onClick={() => setTransferZone(z)} aria-label={`Transfer ${z.domain}`} className="btn-sm btn-ghost">Transfer</button>}
                           {(z.access === 'admin' || z.access === 'owner') && canWrite && (
                             <>
-                              <button onClick={() => startEdit(z)} aria-label={`Edit ${z.domain}`} className="btn-sm btn-ghost">
+                              {z.zone_type !== 'secondary' && <button onClick={() => startEdit(z)} aria-label={`Edit ${z.domain}`} className="btn-sm btn-ghost">
                                 <Edit2 className="w-3.5 h-3.5" />
-                              </button>
+                              </button>}
                               <button onClick={() => deleteZone(z)} aria-label={`Delete ${z.domain}`} className="btn-sm text-danger-500 hover:bg-danger-500/[0.07] rounded-[14px] transition-colors">
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>

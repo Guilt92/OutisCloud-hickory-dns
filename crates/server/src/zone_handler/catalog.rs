@@ -826,6 +826,20 @@ impl Catalog {
         self.notify_refresh_tx = other.notify_refresh_tx.clone();
     }
 
+    /// Carry over the runtime dispatch channel without retaining removed zones.
+    pub fn copy_runtime_config_from(&mut self, other: &Self) {
+        self.notify_refresh_tx = other.notify_refresh_tx.clone();
+    }
+
+    /// Copy the exact existing zone when its publication fingerprint is unchanged.
+    pub fn reuse_zone_from(&mut self, name: &LowerName, other: &Self) -> bool {
+        let Some(handlers) = other.handlers.get(name) else {
+            return false;
+        };
+        self.handlers.insert(name.clone(), handlers.clone());
+        true
+    }
+
     /// Configure the channel used to enqueue accepted secondary NOTIFY
     /// messages for bounded asynchronous refresh processing.
     pub fn set_notify_refresh_tx(

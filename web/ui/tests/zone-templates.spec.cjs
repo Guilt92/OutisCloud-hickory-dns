@@ -88,3 +88,52 @@ test('zone history diff renders revision setting changes', async ({ page }) => {
   await expect(page.getByText('+ www A 192.0.2.10')).toBeVisible()
   await expect(page.getByText('geodns_enabled: false → true')).toBeVisible()
 })
+
+test('admin provisions a secondary and updates its primary endpoint', async ({ page }) => {
+  let created
+  let updated
+  const zone = { id: 'ui-transfer-zone', domain: 'transfer.example', zone_type: 'secondary',
+    status: 'active', access: 'admin', geodns_enabled: false, tags: [] }
+  await page.addInitScript(() => {
+    const user = { username: 'transfer-admin', role: 'admin' }
+    localStorage.setItem('token', 'ui-transfer-token')
+    localStorage.setItem('user', JSON.stringify(user))
+    localStorage.setItem('auth-storage', JSON.stringify({ state: {
+      token: 'ui-transfer-token', user, isAuthenticated: true,
+    }, version: 0 }))
+  })
+  await page.route('**/api/v1/nameservers', (route) => route.fulfill({ json: [] }))
+  await page.route('**/api/v1/zone-templates', (route) => route.fulfill({ json: [] }))
+  await page.route('**/api/v1/zones**', (route) => {
+    const path = new URL(route.request().url()).pathname
+    const method = route.request().method()
+    if (method === 'POST') {
+      created = route.request().postDataJSON()
+      return route.fulfill({ status: 201, json: { id: zone.id, secondary_pending_transfer: true } })
+    }
+    if (method === 'PUT') {
+      updated = route.request().postDataJSON()
+      return route.fulfill({ status: 202, json: { publication_pending: false } })
+    }
+    if (path.endsWith(zone.id)) {
+      return route.fulfill({ json: { data: { secondary: {
+        masters: updated?.secondary_masters || created.secondary_masters, has_transfer: false,
+      } } } })
+    }
+    if (path.endsWith('members') || path.endsWith('revisions')) return route.fulfill({ json: [] })
+    return route.fulfill({ headers: { 'x-total-count': created ? '1' : '0' }, json: created ? [zone] : [] })
+  })
+  await page.goto('/admin/zones')
+  await page.getByLabel('Domain', { exact: true }).fill(zone.domain)
+  await page.getByLabel('Zone type').selectOption('secondary')
+  await page.getByLabel('Primary endpoints').fill('192.0.2.10:5353')
+  await page.getByRole('button', { name: 'Create Zone', exact: true }).click()
+  await expect.poll(() => created).toMatchObject({
+    domain: 'transfer.example.', geodns_enabled: false, secondary_masters: ['192.0.2.10:5353'],
+  })
+  await page.getByRole('button', { name: 'Manage transfer.example' }).click()
+  await expect(page.getByText('Waiting for the first successful transfer.')).toBeVisible()
+  await page.getByLabel('Primary endpoints').fill('192.0.2.20:53')
+  await page.getByRole('button', { name: 'Save endpoints' }).click()
+  await expect.poll(() => updated).toEqual({ secondary_masters: ['192.0.2.20:53'] })
+})

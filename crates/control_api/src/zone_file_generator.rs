@@ -441,6 +441,7 @@ pub fn generate_full(
     generate_full_with_transfer_policies(
         base_dir,
         zones,
+        Vec::new(),
         ecs_zones,
         dnssec_keys,
         &HashMap::new(),
@@ -454,9 +455,74 @@ pub fn generate_full(
 
 /// Full publisher variant carrying the per-zone AXFR policy from persistent
 /// control-plane state into the live Hickory server configuration.
+pub fn secondary_zone_filename(zone_id: &str) -> String {
+    format!("zone.secondary.{zone_id}")
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct SecondaryReplicaObservation {
+    replica: String,
+    attempted_at: u64,
+    duration_ms: u64,
+    outcome: String,
+    last_success_at: Option<u64>,
+    error: Option<String>,
+}
+
+pub async fn secondary_replica_observations(path: &Path) -> Vec<SecondaryReplicaObservation> {
+    use tokio::io::AsyncReadExt;
+    let (Some(parent), Some(file)) = (path.parent(), path.file_name()) else {
+        return Vec::new();
+    };
+    let Ok(mut directory) = tokio::fs::read_dir(parent.join(".secondary-status").join(file)).await
+    else {
+        return Vec::new();
+    };
+    let mut observations = Vec::new();
+    for _ in 0..32 {
+        let Ok(Some(entry)) = directory.next_entry().await else {
+            break;
+        };
+        if !entry.file_type().await.is_ok_and(|kind| kind.is_file())
+            || entry.path().extension().and_then(|ext| ext.to_str()) != Some("toml")
+        {
+            continue;
+        }
+        let Ok(file) = tokio::fs::File::open(entry.path()).await else {
+            continue;
+        };
+        let mut data = String::new();
+        if file.take(4097).read_to_string(&mut data).await.is_ok() && data.len() <= 4096 {
+            if let Ok(observation) = toml::from_str::<SecondaryReplicaObservation>(&data) {
+                observations.push(observation);
+            }
+        }
+    }
+    observations.sort_by(|a, b| {
+        b.attempted_at
+            .cmp(&a.attempted_at)
+            .then_with(|| a.replica.cmp(&b.replica))
+    });
+    observations
+}
+
+pub async fn secondary_transfer_snapshot(
+    path: &Path,
+) -> Option<(u32, chrono::DateTime<chrono::Utc>)> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let received_at = file.metadata().await.ok()?.modified().ok()?;
+    // The AXFR writer emits $ORIGIN and the opening SOA first.
+    let mut prefix = Vec::new();
+    file.take(4096).read_to_end(&mut prefix).await.ok()?;
+    let serial = soa_serial_in(&String::from_utf8_lossy(&prefix))?;
+    Some((serial, received_at.into()))
+}
+
 pub fn generate_full_with_transfer_policies(
     base_dir: &str,
     zones: Vec<(String, String, bool)>,
+    secondaries: Vec<(String, String, Vec<String>)>,
     ecs_zones: &HashSet<String>,
     dnssec_keys: &HashMap<String, Vec<(String, String)>>,
     transfer_policies: &HashMap<String, String>,
@@ -486,6 +552,19 @@ pub fn generate_full_with_transfer_policies(
     // Build TOML configuration
     let mut toml_builder = TomlConfigBuilder::from_env();
     toml_builder.set_directory(base_dir);
+
+    for (id, domain, masters) in secondaries {
+        if masters.is_empty()
+            || masters
+                .iter()
+                .any(|master| master.parse::<std::net::SocketAddr>().is_err())
+        {
+            anyhow::bail!("secondary zone {domain} has invalid primary endpoints");
+        }
+        let file = secondary_zone_filename(&id);
+        expected_files.insert(file.clone());
+        toml_builder.add_secondary(domain, file, masters)?;
+    }
 
     for (zone_id, domain, geodns_enabled) in &zones {
         let domain_norm = domain.trim_end_matches('.').to_ascii_lowercase();
@@ -726,11 +805,12 @@ pub async fn generate_all(
     let base = base_dir.to_string();
 
     let zones_rows = db
-        .query("SELECT CAST(id AS varchar) AS id, domain, coalesce(geodns_enabled, true) AS geo, COALESCE(ecs_enabled, false) AS ecs, COALESCE(dnssec_enabled, false) AS signed, COALESCE(axfr_policy, 'Deny') AS axfr_policy, COALESCE(axfr_allowed_peers, '{}'::text[]) AS axfr_allowed_peers, COALESCE(dnssec_proof_type, 'nsec') AS proof_type, COALESCE(dnssec_nsec3_salt, '') AS nsec3_salt, COALESCE(dnssec_nsec3_iterations, 0) AS nsec3_iterations, COALESCE(dnssec_nsec3_opt_out, false) AS nsec3_opt_out FROM zones WHERE COALESCE(status, 'active') IN ('active', 'held') ORDER BY domain", &[])
+        .query("SELECT CAST(id AS varchar) AS id, domain, coalesce(geodns_enabled, true) AS geo, COALESCE(ecs_enabled, false) AS ecs, COALESCE(dnssec_enabled, false) AS signed, COALESCE(axfr_policy, 'Deny') AS axfr_policy, COALESCE(axfr_allowed_peers, '{}'::text[]) AS axfr_allowed_peers, COALESCE(dnssec_proof_type, 'nsec') AS proof_type, COALESCE(dnssec_nsec3_salt, '') AS nsec3_salt, COALESCE(dnssec_nsec3_iterations, 0) AS nsec3_iterations, COALESCE(dnssec_nsec3_opt_out, false) AS nsec3_opt_out, zone_type, secondary_masters FROM zones WHERE COALESCE(status, 'active') IN ('active', 'held') ORDER BY domain", &[])
         .await
         .context("failed to read zones")?;
 
     let mut zones_vec = Vec::new();
+    let mut secondaries = Vec::new();
     let mut ecs_zones: HashSet<String> = HashSet::new();
     let mut signed_zones: HashSet<String> = HashSet::new();
     let mut transfer_policies: HashMap<String, String> = HashMap::new();
@@ -742,6 +822,10 @@ pub async fn generate_all(
     for z in zones_rows {
         let zone_id: String = z.get("id");
         let domain: String = z.get("domain");
+        if z.get::<_, &str>("zone_type") == "secondary" {
+            secondaries.push((zone_id, domain, z.get("secondary_masters")));
+            continue;
+        }
         let enabled: bool = z.get("geo");
         let signed: bool = z.get("signed");
         if signed && enabled {
@@ -846,6 +930,7 @@ pub async fn generate_all(
         generate_full_with_transfer_policies(
             &base,
             zones_vec,
+            secondaries,
             &ecs_zones,
             &dnssec_keys,
             &transfer_policies,
